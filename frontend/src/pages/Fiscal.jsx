@@ -1,6 +1,38 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import api from "../api/axios";
+import FiscalSettingsForm from "../components/FiscalSettingsForm";
+import Toast from "../components/Toast";
+import { downloadFile } from "../utils/download";
 import { formatCurrency } from "../utils/formatters";
+
+function EstimateCard({ title, values, note }) {
+  return (
+    <article className="stat-card">
+      <span className="stat-label">{title}</span>
+      <dl className="estimate-list">
+        <div>
+          <dt>Incassato</dt>
+          <dd>{formatCurrency(values.received)}</dd>
+        </div>
+        <div>
+          <dt>Lordo stimato</dt>
+          <dd>{formatCurrency(values.gross)}</dd>
+        </div>
+        <div>
+          <dt>Trattenute stimate</dt>
+          <dd>{formatCurrency(values.withholding)}</dd>
+        </div>
+        <div>
+          <dt>Netto stimato</dt>
+          <dd>
+            <strong>{formatCurrency(values.net)}</strong>
+          </dd>
+        </div>
+      </dl>
+      <span className="muted small-note">{note}</span>
+    </article>
+  );
+}
 
 const MONTHS = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"];
 
@@ -8,6 +40,10 @@ export default function Fiscal() {
   const [year, setYear] = useState(() => new Date().getFullYear());
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
+  const [showSettings, setShowSettings] = useState(false);
+  const [toast, setToast] = useState(null);
+  const clearToast = useCallback(() => setToast(null), []);
 
   useEffect(() => {
     let active = true;
@@ -25,7 +61,7 @@ export default function Fiscal() {
     return () => {
       active = false;
     };
-  }, [year]);
+  }, [year, reloadKey]);
 
   if (error) {
     return (
@@ -45,17 +81,36 @@ export default function Fiscal() {
     );
   }
 
-  const { totals, occasional } = data;
+  const { totals, occasional, estimates, parameters } = data;
+  const otherRate = parameters.other_tax_rate;
   const maxMonth = Math.max(1, ...data.by_month.flatMap((m) => [Number(m.gross), Number(m.received)]));
   const thresholdTone = occasional.over_threshold ? "danger" : occasional.percent >= 80 ? "warning" : "success";
 
   return (
     <section className="page-grid">
+      <Toast toast={toast} onDone={clearToast} />
+      <p className="notice" role="note">
+        <strong>Sono stime, non dati contabili.</strong> {data.disclaimer}
+      </p>
+
       <section className="panel">
         <div className="section-head">
           <div>
             <h2>Riepilogo fiscale {data.year}</h2>
-            <p className="muted">Lordo per data di lavoro, incassato per data di pagamento.</p>
+            <p className="muted">Maturato per data di lavoro, incassato per data di pagamento.</p>
+          </div>
+          <div className="inline-actions">
+            <button
+              className="ghost-button"
+              type="button"
+              onClick={() =>
+                downloadFile("jobs/fiscal-export/", `promipay_commercialista_${data.year}.csv`, { year: data.year }).catch(
+                  () => setToast({ type: "error", message: "Export non riuscito." })
+                )
+              }
+            >
+              Esporta per il commercialista
+            </button>
           </div>
           <label className="field inline-field">
             <span>Anno</span>
@@ -71,7 +126,7 @@ export default function Fiscal() {
 
         <div className="stats-grid">
           <article className="stat-card">
-            <span className="stat-label">Lordo maturato</span>
+            <span className="stat-label">Maturato (lavori dell'anno)</span>
             <strong className="stat-value">{formatCurrency(totals.gross)}</strong>
           </article>
           <article className="stat-card">
@@ -79,7 +134,7 @@ export default function Fiscal() {
             <strong className="stat-value">{formatCurrency(totals.received)}</strong>
           </article>
           <article className="stat-card">
-            <span className="stat-label">Ritenuta stimata</span>
+            <span className="stat-label">Trattenute stimate</span>
             <strong className="stat-value">{formatCurrency(totals.withholding_estimate)}</strong>
           </article>
           <article className="stat-card">
@@ -90,7 +145,52 @@ export default function Fiscal() {
         <p className="muted small-note">
           Ancora da incassare sui lavori dell'anno: {formatCurrency(totals.outstanding)} &middot; Spese registrate:{" "}
           {formatCurrency(totals.expenses)} (da rimborsare {formatCurrency(totals.expenses_to_reimburse)})
+          {data.undated_jobs > 0 ? ` \u00b7 ${data.undated_jobs} lavori senza data non rientrano nel maturato` : ""}
         </p>
+      </section>
+
+      <section className="panel">
+        <div className="section-head">
+          <div>
+            <h2>Stime separate</h2>
+            <p className="muted">Le prestazioni occasionali e gli altri contratti seguono regole diverse.</p>
+          </div>
+          <button className="ghost-button" type="button" aria-expanded={showSettings} onClick={() => setShowSettings((v) => !v)}>
+            {showSettings ? "Chiudi impostazioni" : "Impostazioni fiscali personali"}
+          </button>
+        </div>
+
+        {showSettings ? (
+          <div className="settings-box">
+            <p className="muted compact-line">
+              Facoltative: lascia vuoto per usare i valori predefiniti. Cambiano solo le stime mostrate qui.
+            </p>
+            <FiscalSettingsForm
+              onSaved={async () => {
+                setReloadKey((key) => key + 1);
+                setToast({ type: "success", message: "Impostazioni fiscali salvate." });
+              }}
+            />
+          </div>
+        ) : null}
+
+        <div className="stats-grid two">
+          <EstimateCard
+            title="Prestazioni occasionali"
+            values={estimates.occasional}
+            note={`Ritenuta d'acconto al ${Math.round(occasional.withholding_rate * 100)}%${parameters.personalized ? " (impostazione personale)" : ""}`}
+          />
+          <EstimateCard
+            title="Altri contratti"
+            values={estimates.other}
+            note={
+              otherRate === null
+                ? "Nessuna percentuale impostata: non viene stimata alcuna trattenuta."
+                : `Trattenute stimate al ${Math.round(otherRate * 100)}% (impostazione personale)`
+            }
+          />
+        </div>
+        {parameters.tax_regime ? <p className="muted small-note">Regime indicato: {parameters.tax_regime}</p> : null}
       </section>
 
       <section className="panel">
@@ -107,7 +207,7 @@ export default function Fiscal() {
           <div className={`progress-bar tone-bar-${thresholdTone}`} style={{ width: `${Math.min(occasional.percent, 100)}%` }} />
         </div>
         <p className="muted">
-          Incassato {formatCurrency(occasional.received)} &middot;{" "}
+          Lordo stimato incassato {formatCurrency(occasional.received)} &middot;{" "}
           {occasional.over_threshold
             ? "Soglia superata: verifica la tua posizione con un commercialista."
             : `Margine residuo ${formatCurrency(occasional.remaining)}`}
@@ -138,7 +238,7 @@ export default function Fiscal() {
 
       <div className="dashboard-grid">
         <section className="panel">
-          <h2>Per agenzia</h2>
+          <h2>Per committente</h2>
           {data.by_agency.length === 0 ? (
             <p className="muted">Nessun dato per l'anno selezionato.</p>
           ) : (
@@ -146,7 +246,7 @@ export default function Fiscal() {
               <table className="data-table compact-table">
                 <thead>
                   <tr>
-                    <th>Agenzia</th>
+                    <th>Committente</th>
                     <th>Lavori</th>
                     <th>Lordo</th>
                     <th>Incassato</th>
@@ -154,7 +254,7 @@ export default function Fiscal() {
                 </thead>
                 <tbody>
                   {data.by_agency.map((row) => (
-                    <tr key={row.agency_id}>
+                    <tr key={row.name}>
                       <td>{row.name}</td>
                       <td>{row.jobs}</td>
                       <td>{formatCurrency(row.gross)}</td>
@@ -190,10 +290,6 @@ export default function Fiscal() {
         </section>
       </div>
 
-      <p className="muted small-note">
-        Stime indicative: ritenuta d'acconto calcolata al {Math.round(occasional.withholding_rate * 100)}% sugli incassi
-        da prestazioni occasionali. Non sostituisce il parere di un commercialista.
-      </p>
     </section>
   );
 }

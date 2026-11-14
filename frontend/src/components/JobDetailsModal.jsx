@@ -1,5 +1,7 @@
 import { useState } from "react";
 import api, { apiErrorMessage } from "../api/axios";
+import { invoiceStatusOptions, labelOf, paymentKindOptions } from "../utils/constants";
+import { downloadFile } from "../utils/download";
 import { formatCurrency, formatDate, formatFileSize, todayIso } from "../utils/formatters";
 
 const TABS = [
@@ -45,12 +47,15 @@ export default function JobDetailsModal({ job, onClose, onChanged }) {
         <div className="section-head">
           <div>
             <h3 id="details-title">
-              {job.agency?.name ?? "-"} &middot; {formatDate(job.first_day)}
+              {job.payer_name}
+              {job.first_day ? <> &middot; {formatDate(job.first_day)}</> : null}
             </h3>
             <p className="muted">
               Totale {formatCurrency(job.total)} &middot; Incassato {formatCurrency(job.amount_paid)} &middot; Residuo{" "}
               <strong>{formatCurrency(job.amount_due)}</strong>
+              {job.due_date ? <> &middot; Scadenza {formatDate(job.due_date)}</> : <> &middot; Scadenza da pianificare</>}
             </p>
+            {job.notes ? <p className="muted note-line">{job.notes}</p> : null}
           </div>
           <button className="secondary-button" type="button" onClick={onClose} disabled={busy}>
             Chiudi
@@ -89,11 +94,13 @@ function PaymentsTab({ job, busy, run }) {
   const [amount, setAmount] = useState(() => (Number(job.amount_due) > 0 ? job.amount_due : ""));
   const [date, setDate] = useState(todayIso);
   const [note, setNote] = useState("");
+  const [kind, setKind] = useState("payment");
+  const remaining = Number(job.amount_due);
 
   const addPayment = async (event) => {
     event.preventDefault();
     const ok = await run(
-      () => api.post("payments/", { job: job.id, amount, date, note: note.trim() }),
+      () => api.post("payments/", { job: job.id, amount, date, kind, note: note.trim() }),
       "Pagamento registrato.",
       "Registrazione pagamento non riuscita."
     );
@@ -110,7 +117,8 @@ function PaymentsTab({ job, busy, run }) {
           {job.payments.map((payment) => (
             <li key={payment.id} className="agency-item">
               <span>
-                <strong>{formatCurrency(payment.amount)}</strong> il {formatDate(payment.date)}
+                <span className="mini-badge tone-neutral">{labelOf(paymentKindOptions, payment.kind)}</span>{" "}
+                <strong>{formatCurrency(payment.amount)}</strong> incassato il {formatDate(payment.date)}
                 {payment.note ? <span className="muted"> &middot; {payment.note}</span> : null}
               </span>
               <button
@@ -130,14 +138,29 @@ function PaymentsTab({ job, busy, run }) {
 
       <form className="form-grid two-columns payment-form" onSubmit={addPayment}>
         <label className="field">
-          <span>Importo</span>
-          <input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          <span>Tipo</span>
+          <select value={kind} onChange={(e) => setKind(e.target.value)}>
+            {paymentKindOptions.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
         </label>
         <label className="field">
-          <span>Data incasso</span>
+          <span>Importo</span>
+          <input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          {remaining > 0 && Number(amount) !== remaining ? (
+            <button className="link-text align-start" type="button" onClick={() => { setAmount(job.amount_due); setKind("balance"); }}>
+              Usa il residuo ({formatCurrency(remaining)})
+            </button>
+          ) : null}
+        </label>
+        <label className="field">
+          <span>Data effettiva di incasso</span>
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         </label>
-        <label className="field full-width">
+        <label className="field">
           <span>Nota (opzionale)</span>
           <input type="text" value={note} maxLength={255} onChange={(e) => setNote(e.target.value)} />
         </label>
@@ -279,15 +302,7 @@ function DocumentsTab({ job, busy, run, setError }) {
 
   const download = async (attachment) => {
     try {
-      const response = await api.get(`attachments/${attachment.id}/download/`, { responseType: "blob" });
-      const url = window.URL.createObjectURL(response.data);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = attachment.name;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadFile(`attachments/${attachment.id}/download/`, attachment.name);
     } catch (err) {
       console.error("Errore download:", err);
       setError("Download non riuscito.");
@@ -327,6 +342,17 @@ function DocumentsTab({ job, busy, run, setError }) {
       ) : (
         <p className="muted">Nessun documento. Puoi caricare contratti, buste paga o ricevute.</p>
       )}
+
+      {job.invoices?.length ? (
+        <p className="muted compact-line">
+          Fatture e ricevute collegate:{" "}
+          {job.invoices.map((invoice) => (
+            <span key={invoice.id} className="mini-badge tone-neutral spaced">
+              {invoice.number || "senza numero"} &middot; {labelOf(invoiceStatusOptions, invoice.status)}
+            </span>
+          ))}
+        </p>
+      ) : null}
 
       <form className="form-grid payment-form" onSubmit={upload}>
         <label className="field">

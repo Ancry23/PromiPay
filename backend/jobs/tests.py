@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import time
 from datetime import date, timedelta
@@ -9,13 +10,17 @@ from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core import mail
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
+from .backups import BackupError, verify_backup
 from .dates import add_months
-from .models import Agency, Attachment, Expense, Job, Payment
+from .models import (
+    ActivityLog, Agency, Attachment, Campaign, Client, Expense, Invoice, Job, NotificationLog, Payment, SavedFilter,
+)
 
 User = get_user_model()
 
@@ -282,7 +287,7 @@ class JobStatusAndSummaryTests(AuthenticatedApiTestCase):
         self.assertEqual(response["Content-Type"], "text/csv; charset=utf-8")
         rows = response.content.decode("utf-8-sig").strip().splitlines()
         self.assertEqual(len(rows), 2)
-        self.assertTrue(rows[0].startswith("Agenzia;"))
+        self.assertTrue(rows[0].startswith("Committente;"))
         self.assertIn("50,00", rows[1])
 
 
@@ -349,20 +354,65 @@ class CommandTests(TestCase):
     def test_send_payment_reminders(self):
         agency = Agency.objects.create(owner=self.user, name="Late Payer")
         today = timezone.localdate()
-        Job.objects.create(
-            owner=self.user, agency=agency, first_day=add_months(today, -2), work_days=1, daily_pay=10
+        overdue = Job.objects.create(
+            owner=self.user, agency=agency, first_day=add_months(today, -2), work_days=1, daily_pay=10,
+            payment_months=1,
         )
-        Job.objects.create(
-            owner=self.user, agency=agency, first_day=today, work_days=1, daily_pay=10, payment_months=3
+        soon = Job.objects.create(
+            owner=self.user, client_name="Soon Payer", expected_amount=50, due_date=today + timedelta(days=3)
         )
+        Job.objects.create(owner=self.user, agency=agency, first_day=today, work_days=1, daily_pay=10, payment_months=3)
+        Job.objects.create(owner=self.user, client_name="No Due Date", expected_amount=99)
 
         call_command("send_payment_reminders", stdout=StringIO())
 
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].to, ["mario@example.com"])
-        self.assertIn("IN RITARDO", mail.outbox[0].body)
-        self.assertEqual(mail.outbox[0].body.count("Late Payer"), 1)
+        self.assertEqual(len(mail.outbox), 2)
+        by_subject = {m.subject: m.body for m in mail.outbox}
+        self.assertIn("Late Payer", by_subject["PromiPay: 1 pagamenti in ritardo"])
+        self.assertIn("Soon Payer", by_subject["PromiPay: 1 pagamenti in scadenza"])
+        self.assertNotIn("No Due Date", "".join(by_subject.values()))
 
+        logs = NotificationLog.objects.filter(user=self.user)
+        self.assertEqual(logs.count(), 2)
+        self.assertEqual(list(logs.get(category="overdue").jobs.all()), [overdue])
+        self.assertEqual(list(logs.get(category="upcoming").jobs.all()), [soon])
+
+        # Running again the same day sends nothing: no duplicates.
+        call_command("send_payment_reminders", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 2)
+
+        # Overdue reminders are repeated once the repeat interval has passed.
+        logs.filter(category="overdue").update(sent_at=timezone.now() - timedelta(days=8))
+        call_command("send_payment_reminders", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 3)
+
+    def test_reminder_preferences_are_respected(self):
+        today = timezone.localdate()
+        Job.objects.create(owner=self.user, client_name="A", expected_amount=10, due_date=today - timedelta(days=5))
+        Job.objects.create(owner=self.user, client_name="B", expected_amount=10, due_date=today + timedelta(days=10))
+        prefs = self.user.reminder_settings
+
+        prefs.notify_overdue = False
+        prefs.days_before = 14
+        prefs.save()
+        call_command("send_payment_reminders", stdout=StringIO())
+        self.assertEqual([m.subject for m in mail.outbox], ["PromiPay: 1 pagamenti in scadenza"])
+
+        prefs.enabled = False
+        prefs.notify_overdue = True
+        prefs.save()
+        call_command("send_payment_reminders", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_dry_run_sends_and_logs_nothing(self):
+        Job.objects.create(
+            owner=self.user, client_name="A", expected_amount=10, due_date=timezone.localdate() - timedelta(days=1)
+        )
+        out = StringIO()
+        call_command("send_payment_reminders", "--dry-run", stdout=out)
+        self.assertIn("in ritardo", out.getvalue())
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(NotificationLog.objects.count(), 0)
 
 class AccountSecurityTests(APITestCase):
     def setUp(self):
@@ -539,14 +589,14 @@ class FiscalAndStatsTests(AuthenticatedApiTestCase):
 
         occasional = Job.objects.create(
             owner=self.user, agency=self.agency, first_day=date(2026, 1, 10), work_days=10,
-            daily_pay=Decimal("100.00"), contract_type="occasional",
+            daily_pay=Decimal("100.00"), contract_type="occasional", payment_months=1,
         )  # due 2026-02-10
         Payment.objects.create(job=occasional, amount=Decimal("1000.00"), date=date(2026, 2, 5))
         occasional.sync_paid_status()
 
         fixed = Job.objects.create(
             owner=self.user, agency=self.late_agency, first_day=date(2026, 3, 1), work_days=5,
-            daily_pay=Decimal("80.00"), contract_type="fixed",
+            daily_pay=Decimal("80.00"), contract_type="fixed", payment_months=1,
         )  # due 2026-04-01
         Payment.objects.create(job=fixed, amount=Decimal("400.00"), date=date(2026, 4, 21))
         fixed.sync_paid_status()
@@ -584,7 +634,8 @@ class FiscalAndStatsTests(AuthenticatedApiTestCase):
         self.assertEqual(response.data["count"], 2)
 
 
-class BackupCommandTests(TestCase):
+class BackupCommandTests(TransactionTestCase):
+    # Not a TestCase: SQLite cannot back up a database while the test's own transaction is open.
     def test_backup_creates_file_and_rotates(self):
         target = tempfile.mkdtemp(prefix="promipay-test-backup-")
         for _ in range(3):
@@ -593,3 +644,494 @@ class BackupCommandTests(TestCase):
         files = sorted(os.listdir(target))
         self.assertEqual(len(files), 2)
         self.assertTrue(all(f.startswith("promipay_") for f in files))
+
+    def test_verify_backup_restore_test(self):
+        user = User.objects.create_user("mario", password="pw-Sicura-123")
+        Job.objects.create(owner=user, client_name="X", expected_amount=10)
+        target = tempfile.mkdtemp(prefix="promipay-test-backup-")
+        out = StringIO()
+        call_command("backup_db", "--dir", target, stdout=out)
+        self.assertIn("Ripristino verificato (1 lavori", out.getvalue())
+
+        good = os.path.join(target, os.listdir(target)[0])
+        self.assertEqual(verify_backup(good)["jobs_job"], 1)
+
+        corrupt = os.path.join(target, "promipay_corrotto.sqlite3")
+        with open(corrupt, "wb") as handle:
+            handle.write(b"questo non e un database")
+        with self.assertRaises(BackupError):
+            verify_backup(corrupt)
+
+        empty = os.path.join(target, "promipay_vuoto.sqlite3")
+        sqlite3.connect(empty).close()
+        with self.assertRaises(BackupError):
+            verify_backup(empty)
+        with self.assertRaises(CommandError):
+            call_command("verify_backup", corrupt, stdout=StringIO())
+
+    def test_check_health(self):
+        out = StringIO()
+        call_command("check_health", stdout=out)
+        self.assertIn("Tutto ok", out.getvalue())
+
+        with self.settings(BACKUP_MAX_AGE_HOURS=24, BACKUP_DIR=tempfile.mkdtemp(), ADMINS=[("Ops", "ops@example.com")]):
+            with self.assertRaises(CommandError):
+                call_command("check_health", "--notify", stdout=StringIO())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Nessun backup", mail.outbox[0].body)
+
+
+class FlexibleJobTests(AuthenticatedApiTestCase):
+    def test_quick_job_needs_only_payer_and_amount(self):
+        response = self.client.post(
+            "/api/jobs/", {"client_name": "Bar Centrale", "expected_amount": "150.00", "notes": "serata"}, format="json"
+        )
+        self.assertEqual(response.status_code, 201)
+        data = response.data
+        self.assertEqual(data["payer_name"], "Bar Centrale")
+        self.assertIsNone(data["agency"])
+        self.assertEqual(data["total"], "150.00")
+        self.assertIsNone(data["due_date"])
+        self.assertIsNone(data["first_day"])
+        self.assertEqual(data["contract_type"], "unspecified")
+        self.assertEqual(data["amount_type"], "unspecified")
+        self.assertEqual(data["notes"], "serata")
+        self.assertFalse(data["paid"])
+
+    def test_completely_empty_job_is_allowed_and_never_paid(self):
+        response = self.client.post("/api/jobs/", {}, format="json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["payer_name"], "Senza committente")
+        self.assertEqual(response.data["total"], "0.00")
+        self.assertFalse(response.data["paid"])
+
+    def test_quick_job_marked_paid(self):
+        response = self.client.post(
+            "/api/jobs/", {"client_name": "X", "expected_amount": "80", "mark_paid": True}, format="json"
+        )
+        self.assertTrue(response.data["paid"])
+        self.assertEqual(response.data["payments"][0]["kind"], "balance")
+
+    def test_expected_amount_wins_over_days_and_rate(self):
+        response = self.client.post(
+            "/api/jobs/",
+            {"agency_id": self.agency.id, "expected_amount": "250", "amount_type": "net", "work_days": 3,
+             "daily_pay": "100", "gross_amount": "300", "withholding_amount": "50"},
+            format="json",
+        )
+        self.assertEqual(response.data["total"], "250.00")
+        self.assertEqual(response.data["amount_type"], "net")
+
+    def test_due_date_can_be_added_changed_and_removed_later(self):
+        job_id = self.client.post("/api/jobs/", {"client_name": "X", "expected_amount": "10"}, format="json").data["id"]
+
+        added = self.client.patch(f"/api/jobs/{job_id}/", {"due_date": "2026-12-01"}, format="json")
+        self.assertEqual(added.data["due_date"], "2026-12-01")
+
+        # "N months after the work date" takes over when both pieces are present...
+        computed = self.client.patch(
+            f"/api/jobs/{job_id}/", {"first_day": "2026-01-15", "payment_months": 2}, format="json"
+        )
+        self.assertEqual(computed.data["due_date"], "2026-03-15")
+
+        # ...and a date typed by hand switches the rule off again.
+        manual = self.client.patch(f"/api/jobs/{job_id}/", {"due_date": "2026-05-05"}, format="json")
+        self.assertEqual(manual.data["due_date"], "2026-05-05")
+        self.assertIsNone(manual.data["payment_months"])
+
+        removed = self.client.patch(f"/api/jobs/{job_id}/", {"due_date": None}, format="json")
+        self.assertIsNone(removed.data["due_date"])
+
+    def test_cannot_link_foreign_client_or_campaign(self):
+        foreign_client = Client.objects.create(owner=self.other, name="Foreign")
+        foreign_campaign = Campaign.objects.create(owner=self.other, name="Foreign")
+        response = self.client.post(
+            "/api/jobs/", {"end_client_id": foreign_client.id, "campaign_id": foreign_campaign.id}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("end_client_id", response.data)
+        self.assertIn("campaign_id", response.data)
+
+
+class JobFilterTests(AuthenticatedApiTestCase):
+    def setUp(self):
+        super().setUp()
+        today = timezone.localdate()
+        self.with_agency = Job.objects.create(
+            owner=self.user, agency=self.agency, first_day=date(2026, 3, 1), work_days=2, daily_pay=100,
+            contract_type="occasional", due_date=today + timedelta(days=40),
+        )
+        self.manual = Job.objects.create(owner=self.user, client_name="Pizzeria Roma", expected_amount=50)
+        self.partial = Job.objects.create(
+            owner=self.user, client_name="Hotel Sole", expected_amount=1000, contract_type="fixed",
+            due_date=today - timedelta(days=2), first_day=date(2026, 6, 10),
+        )
+        Payment.objects.create(job=self.partial, amount=300, kind="advance")
+
+    def ids(self, query):
+        return {j["id"] for j in self.client.get(f"/api/jobs/?{query}").data["results"]}
+
+    def test_partial_status(self):
+        self.assertEqual(self.ids("status=partial"), {self.partial.id})
+        job = self.client.get(f"/api/jobs/{self.partial.id}/").data
+        self.assertEqual(job["amount_paid"], "300.00")
+        self.assertEqual(job["amount_due"], "700.00")
+
+    def test_due_date_presence(self):
+        self.assertEqual(self.ids("has_due_date=false"), {self.manual.id})
+        self.assertEqual(self.ids("has_due_date=true"), {self.with_agency.id, self.partial.id})
+
+    def test_payer_contract_amount_and_periods(self):
+        self.assertEqual(self.ids("payer=roma"), {self.manual.id})
+        self.assertEqual(self.ids("payer=agency"), {self.with_agency.id})
+        self.assertEqual(self.ids("contract_type=unspecified"), {self.manual.id})
+        self.assertEqual(self.ids("amount_min=100&amount_max=500"), {self.with_agency.id})
+        self.assertEqual(self.ids("first_from=2026-06-01&first_to=2026-06-30"), {self.partial.id})
+        self.assertEqual(self.ids("search=sole"), {self.partial.id})
+
+    def test_undated_jobs_are_listed_last(self):
+        ordered = [j["id"] for j in self.client.get("/api/jobs/").data["results"]]
+        self.assertEqual(ordered, [self.partial.id, self.with_agency.id, self.manual.id])
+
+
+class SavedFilterTests(AuthenticatedApiTestCase):
+    def test_new_users_get_suggested_views(self):
+        names = {f["name"] for f in self.client.get("/api/saved-filters/").data}
+        self.assertEqual(names, {"Pagamenti urgenti", "Occasionali da incassare", "Lavori senza scadenza"})
+
+    def test_create_and_single_default(self):
+        first = self.client.post(
+            "/api/saved-filters/",
+            {"name": "Grandi importi", "params": {"amount_min": 500, "status": ""}, "is_default": True},
+            format="json",
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(first.data["params"], {"amount_min": "500"})
+
+        urgent = SavedFilter.objects.get(owner=self.user, name="Pagamenti urgenti")
+        self.client.patch(f"/api/saved-filters/{urgent.id}/", {"is_default": True}, format="json")
+        defaults = SavedFilter.objects.filter(owner=self.user, is_default=True)
+        self.assertEqual([f.name for f in defaults], ["Pagamenti urgenti"])
+
+    def test_rejects_unknown_keys_and_duplicates(self):
+        bad = self.client.post("/api/saved-filters/", {"name": "X", "params": {"hack": 1}}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        dup = self.client.post("/api/saved-filters/", {"name": "Pagamenti urgenti", "params": {}}, format="json")
+        self.assertEqual(dup.status_code, 400)
+
+    def test_filters_are_private(self):
+        self.client.force_authenticate(self.other)
+        mine = SavedFilter.objects.filter(owner=self.user).first()
+        self.assertEqual(self.client.delete(f"/api/saved-filters/{mine.id}/").status_code, 404)
+
+
+class DashboardAnalyticsTests(AuthenticatedApiTestCase):
+    def setUp(self):
+        super().setUp()
+        today = timezone.localdate()
+        self.today = today
+
+        def job(amount, contract, due, **extra):
+            return Job.objects.create(
+                owner=self.user, client_name="C", expected_amount=amount, contract_type=contract, due_date=due, **extra
+            )
+
+        self.this_month = job(100, "occasional", today)
+        self.next_month = job(400, "fixed", add_months(today, 1))
+        Payment.objects.create(job=self.next_month, amount=150, kind="advance")  # 250 left
+        self.far = job(900, "other", add_months(today, 14))
+        self.overdue = job(60, "unspecified", today - timedelta(days=40))
+        self.unscheduled = job(70, "unspecified", None)
+        paid = job(500, "occasional", today - timedelta(days=10))
+        paid.settle(on_date=today - timedelta(days=4))
+
+        other_job = Job.objects.create(owner=self.other, client_name="Z", expected_amount=9999, due_date=today)
+        self.assertIsNotNone(other_job.pk)
+
+    def test_forecast_buckets(self):
+        data = self.client.get("/api/jobs/forecast/").data
+        self.assertEqual(data["months"], 6)
+        self.assertEqual(len(data["buckets"]), 6)
+        self.assertEqual(data["buckets"][0]["by_contract"]["occasional"], "100.00")
+
+        next_key = f"{self.next_month.due_date.year}-{self.next_month.due_date.month:02d}"
+        bucket = next(b for b in data["buckets"] if b["month"] == next_key)
+        # Advances already received are subtracted: 400 - 150.
+        self.assertEqual(bucket["by_contract"]["fixed"], "250.00")
+
+        self.assertEqual(data["overdue_total"], "60.00")
+        self.assertEqual(data["unscheduled_total"], "70.00")
+        self.assertEqual(data["unscheduled_count"], 1)
+        self.assertEqual(data["beyond_total"], "900.00")
+        # Unscheduled, overdue and paid jobs never end up in the chart.
+        self.assertEqual(Decimal(data["scheduled_total"]), Decimal("350.00"))
+
+    def test_forecast_twelve_months_and_validation(self):
+        data = self.client.get("/api/jobs/forecast/?months=12").data
+        self.assertEqual(len(data["buckets"]), 12)
+        self.assertEqual(data["beyond_total"], "900.00")
+        self.assertEqual(self.client.get("/api/jobs/forecast/?months=7").status_code, 400)
+
+    def test_summary(self):
+        data = self.client.get("/api/jobs/summary/").data
+        self.assertEqual(data["expected_total"], "2030.00")
+        self.assertEqual(data["received_total"], "650.00")
+        self.assertEqual(data["outstanding_total"], "1380.00")
+        self.assertEqual(data["overdue_count"], 1)
+        self.assertEqual(data["overdue_amount"], "60.00")
+        self.assertEqual(data["expected_7_days"], "100.00")
+        self.assertEqual(Decimal(data["expected_90_days"]), Decimal("350.00"))
+        self.assertEqual(data["unscheduled_count"], 1)
+        self.assertEqual(data["unscheduled_amount"], "70.00")
+        self.assertEqual(data["no_contract_count"], 2)
+
+    def test_contract_history(self):
+        rows = {r["contract_type"]: r for r in self.client.get("/api/jobs/contract-stats/").data}
+        self.assertEqual(rows["occasional"]["jobs"], 2)
+        self.assertEqual(rows["occasional"]["accrued"], "600.00")
+        self.assertEqual(rows["occasional"]["received"], "500.00")
+        self.assertEqual(rows["occasional"]["average_amount"], "300.00")
+        self.assertEqual(rows["occasional"]["avg_delay_days"], 6.0)
+        self.assertEqual(rows["fixed"]["received"], "150.00")
+        self.assertIsNone(rows["fixed"]["avg_delay_days"])
+        self.assertEqual(set(rows), {"fixed", "occasional", "other", "unspecified"})
+
+
+class ClientCampaignTests(AuthenticatedApiTestCase):
+    def test_crud_and_earnings_breakdown(self):
+        client_id = self.client.post(
+            "/api/clients/", {"name": "Brand X", "contact_name": "Lucia", "contact_email": "l@example.com"}, format="json"
+        ).data["id"]
+        campaign = self.client.post(
+            "/api/campaigns/",
+            {"name": "Tour Estate", "client": client_id, "agency": self.agency.id, "location": "Rimini"},
+            format="json",
+        )
+        self.assertEqual(campaign.status_code, 201)
+        self.assertEqual(campaign.data["client_name"], "Brand X")
+
+        self.client.post(
+            "/api/jobs/",
+            {"agency_id": self.agency.id, "end_client_id": client_id, "campaign_id": campaign.data["id"],
+             "expected_amount": "300", "location": "Rimini", "mark_paid": True},
+            format="json",
+        )
+        self.client.post("/api/jobs/", {"client_name": "Privato", "expected_amount": "100"}, format="json")
+
+        by_client = self.client.get("/api/jobs/earnings/?by=client").data
+        self.assertEqual(by_client[0], {
+            "id": client_id, "name": "Brand X", "jobs": 1, "total": "300.00", "received": "300.00", "outstanding": "0.00",
+        })
+        self.assertEqual(by_client[1]["name"], "Senza cliente finale")
+
+        by_campaign = {r["name"]: r for r in self.client.get("/api/jobs/earnings/?by=campaign").data}
+        self.assertEqual(by_campaign["Tour Estate"]["total"], "300.00")
+        by_agency = {r["name"]: r for r in self.client.get("/api/jobs/earnings/?by=agency").data}
+        self.assertEqual(by_agency["Privato"]["outstanding"], "100.00")
+        self.assertEqual(self.client.get("/api/jobs/earnings/?by=boh").status_code, 400)
+
+    def test_deleting_client_keeps_jobs(self):
+        client = Client.objects.create(owner=self.user, name="Brand X")
+        job = Job.objects.create(owner=self.user, end_client=client, expected_amount=10)
+        self.client.delete(f"/api/clients/{client.id}/")
+        job.refresh_from_db()
+        self.assertIsNone(job.end_client)
+
+    def test_campaign_rejects_foreign_client(self):
+        foreign = Client.objects.create(owner=self.other, name="Foreign")
+        response = self.client.post("/api/campaigns/", {"name": "C", "client": foreign.id}, format="json")
+        self.assertEqual(response.status_code, 400)
+
+
+@override_settings(MEDIA_ROOT=tempfile.mkdtemp(prefix="promipay-test-media-"))
+class InvoiceApiTests(AuthenticatedApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.job_a = Job.objects.create(owner=self.user, client_name="A", expected_amount=100)
+        self.job_b = Job.objects.create(owner=self.user, client_name="B", expected_amount=200)
+
+    def test_invoice_lifecycle_with_multiple_jobs(self):
+        created = self.client.post(
+            "/api/invoices/",
+            {"number": "2026/001", "status": "issued", "issue_date": "2026-03-01", "due_date": "2026-03-31",
+             "amount": "300.00", "jobs": [self.job_a.id, self.job_b.id]},
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201)
+        invoice_id = created.data["id"]
+        self.assertEqual({j["payer_name"] for j in created.data["jobs_detail"]}, {"A", "B"})
+        self.assertTrue(created.data["is_overdue"])  # issued, due date in the past
+        self.assertFalse(created.data["has_file"])
+
+        job = self.client.get(f"/api/jobs/{self.job_a.id}/").data
+        self.assertEqual(job["invoices"][0]["number"], "2026/001")
+
+        upload = self.client.post(
+            f"/api/invoices/{invoice_id}/file/",
+            {"file": SimpleUploadedFile("fattura.pdf", b"%PDF-1.4 fattura")},
+            format="multipart",
+        )
+        self.assertEqual(upload.status_code, 200)
+        self.assertTrue(upload.data["has_file"])
+        path = Invoice.objects.get(id=invoice_id).file.path
+
+        download = self.client.get(f"/api/invoices/{invoice_id}/download/")
+        self.assertEqual(b"".join(download.streaming_content), b"%PDF-1.4 fattura")
+
+        paid = self.client.patch(f"/api/invoices/{invoice_id}/", {"status": "paid"}, format="json")
+        self.assertFalse(paid.data["is_overdue"])
+
+        self.client.delete(f"/api/invoices/{invoice_id}/")
+        self.assertFalse(os.path.exists(path))
+
+    def test_invoice_is_optional_and_minimal(self):
+        response = self.client.post("/api/invoices/", {"kind": "receipt"}, format="json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data["status"], "draft")
+        self.assertEqual(response.data["jobs"], [])
+
+    def test_rejects_foreign_jobs_bad_files_and_foreign_access(self):
+        foreign_job = Job.objects.create(owner=self.other, client_name="Z", expected_amount=1)
+        self.assertEqual(self.client.post("/api/invoices/", {"jobs": [foreign_job.id]}, format="json").status_code, 400)
+
+        invoice = Invoice.objects.create(owner=self.user, number="1")
+        bad = self.client.post(
+            f"/api/invoices/{invoice.id}/file/", {"file": SimpleUploadedFile("x.exe", b"x")}, format="multipart"
+        )
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.client.get(f"/api/invoices/{invoice.id}/download/").status_code, 404)
+
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(f"/api/invoices/{invoice.id}/").status_code, 404)
+
+
+class ActivityLogTests(AuthenticatedApiTestCase):
+    def summaries(self, query=""):
+        return [row["summary"] for row in self.client.get(f"/api/activity/{query}").data["results"]]
+
+    def test_changes_are_recorded(self):
+        job_id = self.client.post("/api/jobs/", {"client_name": "Bar", "expected_amount": "100"}, format="json").data["id"]
+        self.client.patch(f"/api/jobs/{job_id}/", {"expected_amount": "120", "notes": "ritoccato"}, format="json")
+        self.client.patch(f"/api/jobs/{job_id}/", {"notes": "ritoccato"}, format="json")  # nothing changed
+        payment_id = self.client.post("/api/payments/", {"job": job_id, "amount": "20", "kind": "advance"}, format="json").data["id"]
+        self.client.patch(f"/api/payments/{payment_id}/", {"amount": "30"}, format="json")
+        self.client.delete(f"/api/payments/{payment_id}/")
+        self.client.post("/api/expenses/", {"job": job_id, "amount": "5", "category": "parking"}, format="json")
+        self.client.post(f"/api/jobs/{job_id}/settle/")
+
+        log = self.summaries()
+        self.assertEqual(len(log), 7)
+        self.assertEqual(log[-1], "Aggiunto: lavoro per Bar (100.00 EUR)")
+        self.assertIn("Modificato: lavoro per Bar (120.00 EUR) (expected_amount, notes)", log)
+        self.assertIn("Aggiunto: acconto di 20.00 EUR da Bar", log)
+        self.assertIn("Modificato: acconto di 30.00 EUR da Bar (amount)", log)
+        self.assertIn("Eliminato: acconto di 30.00 EUR da Bar", log)
+        self.assertIn("Aggiunto: spesa parcheggio di 5.00 EUR (Bar)", log)
+        self.assertEqual(log[0], "Saldo registrato per Bar (120.00 EUR)")
+        self.assertEqual(len(self.summaries("?entity=pagamento")), 4)
+        self.assertEqual(len(self.summaries(f"?job={job_id}")), 7)
+
+    def test_log_survives_job_deletion_and_is_private_and_read_only(self):
+        job_id = self.client.post("/api/jobs/", {"client_name": "Bar", "expected_amount": "100"}, format="json").data["id"]
+        self.client.delete(f"/api/jobs/{job_id}/")
+        self.assertEqual(self.summaries()[0], "Eliminato: lavoro per Bar (100.00 EUR)")
+        self.assertIsNone(ActivityLog.objects.first().job)
+
+        self.assertEqual(self.client.post("/api/activity/", {"summary": "x"}, format="json").status_code, 405)
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.summaries(), [])
+
+
+class SettingsEndpointsTests(AuthenticatedApiTestCase):
+    def test_reminder_settings(self):
+        data = self.client.get("/api/reminders/settings/").data
+        self.assertEqual(data, {
+            "enabled": True, "notify_upcoming": True, "notify_overdue": True, "days_before": 7, "overdue_repeat_days": 7,
+        })
+        updated = self.client.patch("/api/reminders/settings/", {"notify_upcoming": False, "days_before": 3}, format="json")
+        self.assertFalse(updated.data["notify_upcoming"])
+        self.assertEqual(self.client.patch("/api/reminders/settings/", {"days_before": 0}, format="json").status_code, 400)
+
+    def test_reminder_history_is_private(self):
+        NotificationLog.objects.create(user=self.user, category="overdue", subject="Mio")
+        NotificationLog.objects.create(user=self.other, category="overdue", subject="Altrui")
+        subjects = [row["subject"] for row in self.client.get("/api/reminders/history/").data["results"]]
+        self.assertEqual(subjects, ["Mio"])
+
+    def test_personal_fiscal_settings_change_estimates(self):
+        occasional = Job.objects.create(
+            owner=self.user, client_name="A", expected_amount=1000, contract_type="occasional",
+            first_day=date(2026, 2, 1),
+        )
+        Payment.objects.create(job=occasional, amount=1000, date=date(2026, 3, 1))
+        net_job = Job.objects.create(
+            owner=self.user, client_name="B", expected_amount=800, amount_type="net", contract_type="occasional",
+            first_day=date(2026, 2, 1),
+        )
+        Payment.objects.create(job=net_job, amount=800, date=date(2026, 3, 2))
+        fixed = Job.objects.create(
+            owner=self.user, client_name="C", expected_amount=500, contract_type="fixed", first_day=date(2026, 2, 1),
+        )
+        Payment.objects.create(job=fixed, amount=500, date=date(2026, 3, 3))
+
+        default = self.client.get("/api/jobs/fiscal/?year=2026").data
+        self.assertTrue(default["is_estimate"])
+        self.assertIn("non sono dati contabili ufficiali", default["disclaimer"])
+        # 20% on 1000 gross = 200; net 800 at 20% means gross 1000, withholding 200.
+        self.assertEqual(default["estimates"]["occasional"]["withholding"], "400.00")
+        self.assertEqual(default["estimates"]["occasional"]["gross"], "2000.00")
+        self.assertEqual(default["estimates"]["other"]["withholding"], "0.00")
+        self.assertEqual(default["occasional"]["received"], "2000.00")
+
+        saved = self.client.put(
+            "/api/fiscal/settings/",
+            {"occasional_withholding_rate": "10", "other_tax_rate": "23", "occasional_threshold": "1500",
+             "tax_regime": "Prestazione occasionale", "notes": ""},
+            format="json",
+        )
+        self.assertEqual(saved.status_code, 200)
+        custom = self.client.get("/api/jobs/fiscal/?year=2026").data
+        self.assertEqual(custom["estimates"]["other"]["withholding"], "115.00")
+        self.assertEqual(custom["estimates"]["occasional"]["withholding"], "188.89")  # 100 + (800/0.9 - 800)
+        self.assertTrue(custom["occasional"]["over_threshold"])
+        self.assertTrue(custom["parameters"]["personalized"])
+        self.assertEqual(
+            self.client.patch("/api/fiscal/settings/", {"other_tax_rate": "120"}, format="json").status_code, 400
+        )
+
+    def test_accountant_export(self):
+        job = Job.objects.create(
+            owner=self.user, agency=self.agency, expected_amount=1000, contract_type="occasional",
+            first_day=date(2026, 2, 1), withholding_amount=Decimal("200.00"),
+        )
+        Payment.objects.create(job=job, amount=500, date=date(2026, 3, 1), kind="advance", note="primo acconto")
+        invoice = Invoice.objects.create(owner=self.user, number="R-7")
+        invoice.jobs.add(job)
+
+        response = self.client.get("/api/jobs/fiscal-export/?year=2026")
+        self.assertEqual(response.status_code, 200)
+        rows = response.content.decode("utf-8-sig").strip().splitlines()
+        self.assertIn("non sono dati contabili ufficiali", rows[1])
+        self.assertTrue(rows[3].startswith("Data incasso;"))
+        self.assertEqual(
+            rows[4],
+            "2026-03-01;Agency One;;;2026-02-01;Occasionale;Non specificato;Acconto;500,00;500,00;100,00;400,00;"
+            "Dichiarata sul lavoro;R-7;primo acconto",
+        )
+
+
+class HealthEndpointTests(APITestCase):
+    def test_health_is_public_and_reports_checks(self):
+        response = self.client.get("/api/health/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "ok")
+        self.assertEqual(response.data["checks"], {"database": "ok", "storage": "ok"})
+
+
+class PaymentCalendarFilterTests(AuthenticatedApiTestCase):
+    def test_payments_by_period_include_payer(self):
+        job = Job.objects.create(owner=self.user, client_name="Bar", expected_amount=100)
+        Payment.objects.create(job=job, amount=10, date=date(2026, 5, 3))
+        Payment.objects.create(job=job, amount=20, date=date(2026, 6, 3))
+        data = self.client.get("/api/payments/?date_from=2026-05-01&date_to=2026-05-31").data["results"]
+        self.assertEqual([(p["amount"], p["job_label"]) for p in data], [("10.00", "Bar")])

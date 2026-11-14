@@ -1,94 +1,107 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import api, { apiErrorMessage, fetchAll, listResults } from "../api/axios";
+import { useSearchParams } from "react-router-dom";
+import api, { fetchAll, listResults } from "../api/axios";
 import JobDetailsModal from "../components/JobDetailsModal";
+import JobFilters from "../components/JobFilters";
+import JobForm from "../components/JobForm";
 import Toast from "../components/Toast";
+import { amountTypeOptions, contractOptions, labelOf } from "../utils/constants";
+import { downloadFile } from "../utils/download";
 import { daysUntil } from "../utils/dueTone";
 import { formatCurrency, formatDate, todayIso } from "../utils/formatters";
+import { activeParams, emptyFilters, filtersFromParams } from "../utils/jobFilters";
 
 const PAGE_SIZE = 20;
 
-const contractOptions = [
-  { value: "fixed", label: "Determinato" },
-  { value: "occasional", label: "Occasionale" },
-  { value: "other", label: "Altro" },
-];
-
-const statusOptions = [
-  { value: "", label: "Tutti gli stati" },
-  { value: "open", label: "Aperti" },
-  { value: "overdue", label: "In ritardo" },
-  { value: "due_soon", label: "In scadenza (7 giorni)" },
-  { value: "paid", label: "Pagati" },
-];
-
-const initialForm = {
-  agency_id: "",
-  first_day: "",
-  work_days: 1,
-  daily_pay: "",
-  contract_type: "fixed",
-  payment_months: 1,
-  mark_paid: false,
-};
-
-const initialFilters = { status: "", agency: "", search: "" };
-
-const contractLabel = (value) =>
-  contractOptions.find((option) => option.value === value)?.label ?? value;
-
-function getRowTone(dueDate, paid) {
-  if (paid) return "is-paid";
-  const diff = daysUntil(dueDate);
+function getRowTone(job) {
+  if (job.paid) return "is-paid";
+  const diff = daysUntil(job.due_date);
   if (diff === null) return "";
   if (diff < 0) return "is-overdue";
   if (diff <= 5) return "is-soon";
   return "";
 }
 
+function statusLabel(job) {
+  if (job.paid) return `Pagato ${formatDate(job.paid_on)}`;
+  if (Number(job.amount_paid) > 0) return "Parziale";
+  return "Da pagare";
+}
+
 export default function Jobs() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  // Filters arriving in the URL (links from the dashboard) win over the saved default view.
+  const urlFilters = useMemo(() => filtersFromParams(Object.fromEntries(searchParams)), [searchParams]);
+  const hasUrlFilters = Object.keys(activeParams(urlFilters)).length > 0;
+
+  const [filters, setFilters] = useState(urlFilters);
+  const [appliedFilters, setAppliedFilters] = useState(urlFilters);
+  const [ready, setReady] = useState(hasUrlFilters);
+  const [savedFilters, setSavedFilters] = useState([]);
   const [jobs, setJobs] = useState([]);
   const [count, setCount] = useState(0);
   const [page, setPage] = useState(1);
-  const [filters, setFilters] = useState(initialFilters);
-  const [searchInput, setSearchInput] = useState("");
   const [agencies, setAgencies] = useState([]);
+  const [clients, setClients] = useState([]);
+  const [campaigns, setCampaigns] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [submitError, setSubmitError] = useState("");
   const [toast, setToast] = useState(null);
-  const [form, setForm] = useState(initialForm);
-  const [editingId, setEditingId] = useState(null);
-  const [saving, setSaving] = useState(false);
+  const [editingJob, setEditingJob] = useState(null);
+  const [formKey, setFormKey] = useState(0);
   const [deletingId, setDeletingId] = useState(null);
   const [jobToDelete, setJobToDelete] = useState(null);
   const [exporting, setExporting] = useState(false);
-  const [detailsJobId, setDetailsJobId] = useState(null);
+  const [detailsJob, setDetailsJob] = useState(null);
   const [settlingId, setSettlingId] = useState(null);
 
-  const isEditing = editingId !== null;
-  const editingJob = isEditing ? jobs.find((job) => job.id === editingId) : null;
   const totalPages = Math.max(1, Math.ceil(count / PAGE_SIZE));
   const clearToast = useCallback(() => setToast(null), []);
 
+  const loadSavedFilters = useCallback(async () => {
+    const response = await api.get("saved-filters/");
+    setSavedFilters(response.data);
+    return response.data;
+  }, []);
+
+  // First load: address book, saved views, and the default view when the URL has no filters.
+  useEffect(() => {
+    let active = true;
+    fetchAll("agencies/").then((data) => active && setAgencies(data)).catch(console.error);
+    fetchAll("clients/").then((data) => active && setClients(data)).catch(console.error);
+    fetchAll("campaigns/").then((data) => active && setCampaigns(data)).catch(console.error);
+    loadSavedFilters()
+      .then((saved) => {
+        if (!active || hasUrlFilters) return;
+        const preferred = saved.find((item) => item.is_default);
+        if (preferred) {
+          const initial = filtersFromParams(preferred.params);
+          setFilters(initial);
+          setAppliedFilters(initial);
+        }
+      })
+      .catch(console.error)
+      .finally(() => active && setReady(true));
+    return () => {
+      active = false;
+    };
+    // Runs once on mount: later URL changes are handled by the user's own filter edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Debounce: typing in a text filter should not hit the API at every keystroke.
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => {
+      setAppliedFilters(filters);
+      setPage(1);
+    }, 300);
+    return () => window.clearTimeout(timeoutId);
+  }, [filters]);
+
   const queryParams = useMemo(
-    () => ({
-      page,
-      page_size: PAGE_SIZE,
-      status: filters.status || undefined,
-      agency: filters.agency || undefined,
-      search: filters.search || undefined,
-    }),
-    [filters, page]
+    () => ({ ...activeParams(appliedFilters), page, page_size: PAGE_SIZE }),
+    [appliedFilters, page]
   );
-
-  const setField = (key, value) => {
-    setForm((current) => ({ ...current, [key]: value }));
-  };
-
-  const updateFilter = (key, value) => {
-    setFilters((current) => ({ ...current, [key]: value }));
-    setPage(1);
-  };
 
   const loadJobs = useCallback(async () => {
     try {
@@ -111,130 +124,70 @@ export default function Jobs() {
   }, [queryParams]);
 
   useEffect(() => {
-    loadJobs();
-  }, [loadJobs]);
+    if (ready) loadJobs();
+  }, [ready, loadJobs]);
 
+  // /jobs?job=12 opens that job's details (links from the dashboard and the calendar).
+  const jobParam = searchParams.get("job");
   useEffect(() => {
-    fetchAll("agencies/")
-      .then(setAgencies)
-      .catch((err) => console.error("Errore caricamento agenzie:", err));
-  }, []);
+    if (!jobParam) return undefined;
+    let active = true;
+    api
+      .get(`jobs/${jobParam}/`)
+      .then((response) => active && setDetailsJob(response.data))
+      .catch(() => active && setToast({ type: "error", message: "Lavoro non trovato." }));
+    return () => {
+      active = false;
+    };
+  }, [jobParam]);
 
-  // Debounce the free-text search so we do not hit the API on every keystroke.
-  useEffect(() => {
-    const value = searchInput.trim();
-    if (value === filters.search) return undefined;
-
-    const timeoutId = window.setTimeout(() => {
-      setFilters((current) => ({ ...current, search: value }));
-      setPage(1);
-    }, 350);
-    return () => window.clearTimeout(timeoutId);
-  }, [searchInput, filters.search]);
-
-  const resetForm = () => {
-    setForm(initialForm);
-    setEditingId(null);
-    setSubmitError("");
+  const closeDetails = () => {
+    setDetailsJob(null);
+    if (jobParam) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("job");
+      setSearchParams(next, { replace: true });
+    }
   };
 
-  const handleSubmit = async (event) => {
-    event.preventDefault();
+  const refreshDetails = async (message) => {
+    setToast({ type: "success", message });
+    const [response] = await Promise.all([api.get(`jobs/${detailsJob.id}/`), loadJobs()]);
+    setDetailsJob(response.data);
+  };
 
-    const payload = {
-      agency_id: Number(form.agency_id),
-      first_day: form.first_day,
-      work_days: Number(form.work_days),
-      daily_pay: form.daily_pay,
-      contract_type: form.contract_type,
-      payment_months: Number(form.payment_months),
-      mark_paid: form.mark_paid,
-    };
-
-    if (!payload.agency_id || !payload.first_day || !payload.daily_pay) {
-      setSubmitError("Compila agenzia, data e compenso.");
-      return;
-    }
-
-    try {
-      setSaving(true);
-      setSubmitError("");
-
-      if (isEditing) {
-        await api.put(`jobs/${editingId}/`, payload);
-        setToast({ type: "success", message: "Lavoro aggiornato." });
-      } else {
-        await api.post("jobs/", payload);
-        setToast({ type: "success", message: "Lavoro creato." });
-      }
-
-      resetForm();
-      await loadJobs();
-    } catch (err) {
-      console.error("Errore salvataggio lavoro:", err);
-      setSubmitError(apiErrorMessage(err, "Salvataggio non riuscito. Controlla i dati inseriti."));
-    } finally {
-      setSaving(false);
-    }
+  const handleSaved = async (job, { created, detailed }) => {
+    setToast({ type: "success", message: created ? "Lavoro creato." : "Lavoro aggiornato." });
+    setEditingJob(null);
+    setFormKey((key) => key + 1);
+    await loadJobs();
+    // In detailed mode the next step is usually adding expenses and documents.
+    if (created && detailed) setDetailsJob(job);
   };
 
   const startEdit = (job) => {
-    setEditingId(job.id);
-    setSubmitError("");
-    setForm({
-      agency_id: String(job.agency?.id ?? ""),
-      first_day: job.first_day ?? "",
-      work_days: job.work_days ?? 1,
-      daily_pay: job.daily_pay ?? "",
-      contract_type: job.contract_type ?? "fixed",
-      payment_months: job.payment_months ?? 1,
-      mark_paid: false,
-    });
+    setEditingJob(job);
+    setFormKey((key) => key + 1);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleDelete = async () => {
     if (!jobToDelete) return;
-
     try {
       setDeletingId(jobToDelete.id);
-      setSubmitError("");
       await api.delete(`jobs/${jobToDelete.id}/`);
-
-      if (editingId === jobToDelete.id) {
-        resetForm();
+      if (editingJob?.id === jobToDelete.id) {
+        setEditingJob(null);
+        setFormKey((key) => key + 1);
       }
-
       setToast({ type: "success", message: "Lavoro eliminato." });
-      setJobToDelete(null);
       await loadJobs();
     } catch (err) {
       console.error("Errore eliminazione lavoro:", err);
-      setSubmitError("Eliminazione non riuscita.");
+      setToast({ type: "error", message: "Eliminazione non riuscita." });
+    } finally {
       setJobToDelete(null);
-    } finally {
       setDeletingId(null);
-    }
-  };
-
-  const handleExport = async () => {
-    try {
-      setExporting(true);
-      const { page: _page, page_size: _size, ...params } = queryParams;
-      const response = await api.get("jobs/export/", { params, responseType: "blob" });
-      const url = window.URL.createObjectURL(response.data);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `promipay_lavori_${todayIso()}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error("Errore export:", err);
-      setToast({ type: "error", message: "Export non riuscito." });
-    } finally {
-      setExporting(false);
     }
   };
 
@@ -252,7 +205,17 @@ export default function Jobs() {
     }
   };
 
-  const detailsJob = jobs.find((job) => job.id === detailsJobId) ?? null;
+  const handleExport = async () => {
+    try {
+      setExporting(true);
+      await downloadFile("jobs/export/", `promipay_lavori_${todayIso()}.csv`, activeParams(appliedFilters));
+    } catch (err) {
+      console.error("Errore export:", err);
+      setToast({ type: "error", message: "Export non riuscito." });
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <section className="page-grid">
@@ -261,100 +224,24 @@ export default function Jobs() {
       <section className="panel">
         <div className="section-head">
           <div>
-            <h2>{isEditing ? "Modifica lavoro" : "Nuovo lavoro"}</h2>
-            <p className="muted">Registra il compenso e lascia che totale e scadenza vengano calcolati dal backend.</p>
+            <h2>{editingJob ? `Modifica lavoro: ${editingJob.payer_name}` : "Nuovo lavoro"}</h2>
+            <p className="muted">
+              Bastano chi deve pagare e quanto. Tutto il resto e facoltativo e si puo aggiungere dopo.
+            </p>
           </div>
         </div>
-
-        <form className="form-grid two-columns" onSubmit={handleSubmit}>
-          <label className="field">
-            <span>Agenzia</span>
-            <select value={form.agency_id} onChange={(event) => setField("agency_id", event.target.value)}>
-              <option value="">Seleziona agenzia</option>
-              {agencies.map((agency) => (
-                <option key={agency.id} value={agency.id}>
-                  {agency.name}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Data inizio</span>
-            <input type="date" value={form.first_day} onChange={(event) => setField("first_day", event.target.value)} />
-          </label>
-
-          <label className="field">
-            <span>Giorni</span>
-            <input
-              type="number"
-              min="1"
-              value={form.work_days}
-              onChange={(event) => setField("work_days", event.target.value)}
-            />
-          </label>
-
-          <label className="field">
-            <span>Compenso giornaliero</span>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              value={form.daily_pay}
-              onChange={(event) => setField("daily_pay", event.target.value)}
-              placeholder="0.00"
-            />
-          </label>
-
-          <label className="field">
-            <span>Contratto</span>
-            <select value={form.contract_type} onChange={(event) => setField("contract_type", event.target.value)}>
-              {contractOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="field">
-            <span>Mesi pagamento</span>
-            <input
-              type="number"
-              min="1"
-              value={form.payment_months}
-              onChange={(event) => setField("payment_months", event.target.value)}
-            />
-          </label>
-
-          {!editingJob?.paid ? (
-            <label className="field checkbox-field full-width">
-              <input
-                type="checkbox"
-                checked={form.mark_paid}
-                onChange={(event) => setField("mark_paid", event.target.checked)}
-              />
-              <span>Gia saldato (registra un pagamento per l'importo residuo)</span>
-            </label>
-          ) : (
-            <p className="muted compact-line full-width">
-              Lavoro saldato. Per riaprirlo elimina un pagamento da &laquo;Dettagli&raquo;.
-            </p>
-          )}
-
-          {submitError ? <p className="error-text compact full-width">{submitError}</p> : null}
-
-          <div className="actions-row full-width">
-            <button className="primary-button" type="submit" disabled={saving}>
-              {saving ? "Salvataggio..." : isEditing ? "Aggiorna lavoro" : "Crea lavoro"}
-            </button>
-            {isEditing ? (
-              <button className="secondary-button" type="button" onClick={resetForm} disabled={saving}>
-                Annulla
-              </button>
-            ) : null}
-          </div>
-        </form>
+        <JobForm
+          key={formKey}
+          job={editingJob}
+          agencies={agencies}
+          clients={clients}
+          campaigns={campaigns}
+          onSaved={handleSaved}
+          onCancel={() => {
+            setEditingJob(null);
+            setFormKey((key) => key + 1);
+          }}
+        />
       </section>
 
       <section className="panel">
@@ -371,58 +258,37 @@ export default function Jobs() {
           </div>
         </div>
 
-        <div className="filters-bar">
-          <label className="field">
-            <span>Stato</span>
-            <select value={filters.status} onChange={(event) => updateFilter("status", event.target.value)}>
-              {statusOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            <span>Agenzia</span>
-            <select value={filters.agency} onChange={(event) => updateFilter("agency", event.target.value)}>
-              <option value="">Tutte le agenzie</option>
-              {agencies.map((agency) => (
-                <option key={agency.id} value={agency.id}>
-                  {agency.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            <span>Cerca</span>
-            <input
-              type="search"
-              value={searchInput}
-              placeholder="Nome agenzia"
-              onChange={(event) => setSearchInput(event.target.value)}
-            />
-          </label>
-        </div>
+        <JobFilters
+          filters={filters}
+          onChange={setFilters}
+          agencies={agencies}
+          savedFilters={savedFilters}
+          onSavedFiltersChange={loadSavedFilters}
+        />
 
-        {loading ? <p className="muted">Caricamento in corso...</p> : null}
+        {loading && jobs.length === 0 ? <p className="muted">Caricamento in corso...</p> : null}
         {error ? <p className="error-text">{error}</p> : null}
-
-        {!loading && !error && jobs.length === 0 ? <p className="muted">Nessun lavoro trovato.</p> : null}
+        {!loading && !error && jobs.length === 0 ? (
+          <p className="muted">
+            Nessun lavoro trovato.{" "}
+            {Object.keys(activeParams(appliedFilters)).length > 0 ? (
+              <button className="link-text" type="button" onClick={() => setFilters(emptyFilters)}>
+                Togli i filtri
+              </button>
+            ) : null}
+          </p>
+        ) : null}
 
         {!error && jobs.length > 0 ? (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Agenzia</th>
-                  <th>Data inizio</th>
-                  <th>Giorni</th>
-                  <th>Compenso</th>
-                  <th>Tipo</th>
-                  <th>Pagamento</th>
-                  <th>Totale</th>
+                  <th>Committente</th>
+                  <th>Data lavoro</th>
+                  <th>Contratto</th>
+                  <th>Importo</th>
                   <th>Residuo</th>
-                  <th>Spese da rimb.</th>
                   <th>Scadenza</th>
                   <th>Stato</th>
                   <th>Azioni</th>
@@ -430,54 +296,79 @@ export default function Jobs() {
               </thead>
 
               <tbody>
-                {jobs.map((job) => (
-                  <tr key={job.id} className={getRowTone(job.due_date, job.paid)}>
-                    <td>{job.agency?.name ?? "-"}</td>
-                    <td>{formatDate(job.first_day)}</td>
-                    <td>{job.work_days}</td>
-                    <td>{formatCurrency(job.daily_pay)}</td>
-                    <td>{contractLabel(job.contract_type)}</td>
-                    <td>{job.payment_months} mesi</td>
-                    <td>{formatCurrency(job.total)}</td>
-                    <td>{formatCurrency(job.amount_due)}</td>
-                    <td>{Number(job.expenses_to_reimburse) > 0 ? formatCurrency(job.expenses_to_reimburse) : "-"}</td>
-                    <td>{formatDate(job.due_date)}</td>
-                    <td>
-                      <span className={job.paid ? "status status-paid" : "status status-open"}>
-                        {job.paid ? `Pagato ${formatDate(job.paid_on)}` : Number(job.amount_paid) > 0 ? "Parziale" : "Da pagare"}
-                      </span>
-                    </td>
-                    <td>
-                      <div className="inline-actions">
-                        <button className="ghost-button" type="button" onClick={() => setDetailsJobId(job.id)}>
-                          Dettagli
-                          {job.attachments?.length ? ` (${job.attachments.length})` : ""}
-                        </button>
-                        {!job.paid ? (
-                          <button
-                            className="secondary-button"
-                            type="button"
-                            disabled={settlingId === job.id}
-                            onClick={() => handleSettle(job)}
-                          >
-                            {settlingId === job.id ? "..." : "Salda"}
-                          </button>
+                {jobs.map((job) => {
+                  const extras = [job.campaign?.name, job.end_client?.name, job.location].filter(Boolean);
+                  return (
+                    <tr key={job.id} className={getRowTone(job)}>
+                      <td>
+                        <strong>{job.payer_name}</strong>
+                        {extras.length ? <p className="muted compact-line small-note">{extras.join(" · ")}</p> : null}
+                        {job.notes ? <p className="muted compact-line small-note note-line">{job.notes}</p> : null}
+                      </td>
+                      <td>
+                        {formatDate(job.first_day)}
+                        {job.work_days ? <p className="muted compact-line small-note">{job.work_days} giorni</p> : null}
+                      </td>
+                      <td>{labelOf(contractOptions, job.contract_type)}</td>
+                      <td>
+                        {formatCurrency(job.total)}
+                        {job.amount_type !== "unspecified" ? (
+                          <p className="muted compact-line small-note">
+                            {labelOf(amountTypeOptions, job.amount_type).toLowerCase()}
+                          </p>
                         ) : null}
-                        <button className="ghost-button" type="button" onClick={() => startEdit(job)}>
-                          Modifica
-                        </button>
-                        <button
-                          className="danger-button"
-                          type="button"
-                          disabled={deletingId === job.id}
-                          onClick={() => setJobToDelete(job)}
-                        >
-                          {deletingId === job.id ? "Eliminazione..." : "Elimina"}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td>
+                        {formatCurrency(job.amount_due)}
+                        {Number(job.expenses_to_reimburse) > 0 ? (
+                          <p className="muted compact-line small-note">
+                            + {formatCurrency(job.expenses_to_reimburse)} spese
+                          </p>
+                        ) : null}
+                      </td>
+                      <td>
+                        {job.due_date ? (
+                          formatDate(job.due_date)
+                        ) : (
+                          <button className="link-text" type="button" onClick={() => startEdit(job)}>
+                            Da pianificare
+                          </button>
+                        )}
+                      </td>
+                      <td>
+                        <span className={job.paid ? "status status-paid" : "status status-open"}>{statusLabel(job)}</span>
+                      </td>
+                      <td>
+                        <div className="inline-actions">
+                          <button className="ghost-button" type="button" onClick={() => setDetailsJob(job)}>
+                            Dettagli
+                          </button>
+                          {!job.paid && Number(job.total) > 0 ? (
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              disabled={settlingId === job.id}
+                              onClick={() => handleSettle(job)}
+                            >
+                              {settlingId === job.id ? "..." : "Salda"}
+                            </button>
+                          ) : null}
+                          <button className="ghost-button" type="button" onClick={() => startEdit(job)}>
+                            Modifica
+                          </button>
+                          <button
+                            className="danger-button"
+                            type="button"
+                            disabled={deletingId === job.id}
+                            onClick={() => setJobToDelete(job)}
+                          >
+                            Elimina
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -509,14 +400,7 @@ export default function Jobs() {
       </section>
 
       {detailsJob ? (
-        <JobDetailsModal
-          job={detailsJob}
-          onClose={() => setDetailsJobId(null)}
-          onChanged={async (message) => {
-            setToast({ type: "success", message });
-            await loadJobs();
-          }}
-        />
+        <JobDetailsModal key={detailsJob.id} job={detailsJob} onClose={closeDetails} onChanged={refreshDetails} />
       ) : null}
 
       {jobToDelete ? (
@@ -524,8 +408,14 @@ export default function Jobs() {
           <section className="modal-card" aria-labelledby="job-delete-title">
             <h3 id="job-delete-title">Eliminare questo lavoro?</h3>
             <p className="muted">
-              Stai per rimuovere il lavoro di <strong>{jobToDelete.agency?.name ?? "agenzia sconosciuta"}</strong> del{" "}
-              <strong>{formatDate(jobToDelete.first_day)}</strong>. Verranno eliminati anche pagamenti, spese e documenti.
+              Stai per rimuovere il lavoro di <strong>{jobToDelete.payer_name}</strong>
+              {jobToDelete.first_day ? (
+                <>
+                  {" "}
+                  del <strong>{formatDate(jobToDelete.first_day)}</strong>
+                </>
+              ) : null}
+              . Verranno eliminati anche pagamenti, spese e documenti.
             </p>
             <div className="actions-row">
               <button className="danger-button" type="button" onClick={handleDelete} disabled={deletingId !== null}>

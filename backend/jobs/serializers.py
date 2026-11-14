@@ -8,7 +8,24 @@ from django.utils.encoding import force_str
 from django.utils.http import urlsafe_base64_decode
 from rest_framework import serializers
 
-from .models import Agency, Attachment, Expense, Job, Payment
+from django.utils import timezone
+
+from . import activity
+from .models import (
+    ActivityLog,
+    Agency,
+    Attachment,
+    Campaign,
+    Client,
+    Expense,
+    FiscalSettings,
+    Invoice,
+    Job,
+    NotificationLog,
+    Payment,
+    ReminderSettings,
+    SavedFilter,
+)
 
 User = get_user_model()
 
@@ -18,13 +35,32 @@ def _request_user(serializer):
     return getattr(request, 'user', None)
 
 
-def _limit_job_queryset(serializer, fields):
+def _owned(serializer, model):
+    """Queryset of `model` rows that belong to the current user (empty when anonymous)."""
     user = _request_user(serializer)
     if user is not None and user.is_authenticated:
-        fields['job'].queryset = Job.objects.filter(owner=user)
-    else:
-        fields['job'].queryset = Job.objects.none()
+        return model.objects.filter(owner=user)
+    return model.objects.none()
+
+
+def _limit_job_queryset(serializer, fields):
+    fields['job'].queryset = _owned(serializer, Job)
     return fields
+
+
+def validate_upload(value):
+    extension = os.path.splitext(value.name)[1].lower()
+    if extension not in settings.ALLOWED_ATTACHMENT_EXTENSIONS:
+        allowed = ', '.join(settings.ALLOWED_ATTACHMENT_EXTENSIONS)
+        raise serializers.ValidationError(f'Formato non supportato. Ammessi: {allowed}.')
+    if value.size > settings.MAX_ATTACHMENT_SIZE:
+        limit_mb = settings.MAX_ATTACHMENT_SIZE // (1024 * 1024)
+        raise serializers.ValidationError(f'Il file supera il limite di {limit_mb} MB.')
+    return value
+
+
+def unique_per_owner(model, message):
+    return serializers.UniqueTogetherValidator(queryset=model.objects.all(), fields=['owner', 'name'], message=message)
 
 
 # --- Accounts ---------------------------------------------------------------
@@ -88,7 +124,7 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
         return attrs
 
 
-# --- Agencies ---------------------------------------------------------------
+# --- Address book: agencies, end clients, campaigns ------------------------------
 
 
 class AgencySerializer(serializers.ModelSerializer):
@@ -96,14 +132,8 @@ class AgencySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Agency
-        fields = ['id', 'name', 'owner']
-        validators = [
-            serializers.UniqueTogetherValidator(
-                queryset=Agency.objects.all(),
-                fields=['owner', 'name'],
-                message="Hai gia un'agenzia con questo nome.",
-            )
-        ]
+        fields = ['id', 'name', 'contact_name', 'contact_email', 'contact_phone', 'notes', 'owner']
+        validators = [unique_per_owner(Agency, "Hai gia un'agenzia con questo nome.")]
 
 
 class AgencyNestedSerializer(serializers.ModelSerializer):
@@ -112,13 +142,61 @@ class AgencyNestedSerializer(serializers.ModelSerializer):
         fields = ['id', 'name']
 
 
+class ClientSerializer(serializers.ModelSerializer):
+    owner = serializers.HiddenField(default=serializers.CurrentUserDefault())
+
+    class Meta:
+        model = Client
+        fields = ['id', 'name', 'contact_name', 'contact_email', 'contact_phone', 'notes', 'owner']
+        validators = [unique_per_owner(Client, 'Hai gia un cliente con questo nome.')]
+
+
+class ClientNestedSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Client
+        fields = ['id', 'name']
+
+
+class CampaignSerializer(serializers.ModelSerializer):
+    owner = serializers.HiddenField(default=serializers.CurrentUserDefault())
+    client_name = serializers.CharField(source='client.name', read_only=True, default='')
+    agency_name = serializers.CharField(source='agency.name', read_only=True, default='')
+
+    class Meta:
+        model = Campaign
+        fields = [
+            'id', 'name', 'client', 'client_name', 'agency', 'agency_name',
+            'location', 'start_date', 'end_date', 'notes', 'owner',
+        ]
+        validators = [unique_per_owner(Campaign, 'Hai gia una campagna con questo nome.')]
+
+    def get_fields(self):
+        fields = super().get_fields()
+        fields['client'].queryset = _owned(self, Client)
+        fields['agency'].queryset = _owned(self, Agency)
+        return fields
+
+
+class CampaignNestedSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Campaign
+        fields = ['id', 'name']
+
+
 # --- Job children -----------------------------------------------------------
 
 
-class PaymentSerializer(serializers.ModelSerializer):
+class PaymentNestedSerializer(serializers.ModelSerializer):
     class Meta:
         model = Payment
-        fields = ['id', 'job', 'amount', 'date', 'note']
+        fields = ['id', 'job', 'amount', 'date', 'kind', 'note']
+
+
+class PaymentSerializer(PaymentNestedSerializer):
+    job_label = serializers.CharField(source='job.payer_name', read_only=True)
+
+    class Meta(PaymentNestedSerializer.Meta):
+        fields = PaymentNestedSerializer.Meta.fields + ['job_label']
 
     def get_fields(self):
         return _limit_job_queryset(self, super().get_fields())
@@ -160,14 +238,7 @@ class AttachmentSerializer(serializers.ModelSerializer):
         return _limit_job_queryset(self, super().get_fields())
 
     def validate_file(self, value):
-        extension = os.path.splitext(value.name)[1].lower()
-        if extension not in settings.ALLOWED_ATTACHMENT_EXTENSIONS:
-            allowed = ', '.join(settings.ALLOWED_ATTACHMENT_EXTENSIONS)
-            raise serializers.ValidationError(f'Formato non supportato. Ammessi: {allowed}.')
-        if value.size > settings.MAX_ATTACHMENT_SIZE:
-            limit_mb = settings.MAX_ATTACHMENT_SIZE // (1024 * 1024)
-            raise serializers.ValidationError(f'Il file supera il limite di {limit_mb} MB.')
-        return value
+        return validate_upload(value)
 
     def create(self, validated_data):
         upload = validated_data['file']
@@ -182,16 +253,29 @@ class AttachmentNestedSerializer(serializers.ModelSerializer):
         fields = ['id', 'name', 'size', 'uploaded_at']
 
 
+class InvoiceNestedSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Invoice
+        fields = ['id', 'kind', 'number', 'status']
+
+
 # --- Jobs -------------------------------------------------------------------
 
 
 class JobSerializer(serializers.ModelSerializer):
     agency = AgencyNestedSerializer(read_only=True)
     agency_id = serializers.PrimaryKeyRelatedField(
-        queryset=Agency.objects.none(),
-        source='agency',
-        write_only=True,
+        queryset=Agency.objects.none(), source='agency', write_only=True, required=False, allow_null=True,
     )
+    end_client = ClientNestedSerializer(read_only=True)
+    end_client_id = serializers.PrimaryKeyRelatedField(
+        queryset=Client.objects.none(), source='end_client', write_only=True, required=False, allow_null=True,
+    )
+    campaign = CampaignNestedSerializer(read_only=True)
+    campaign_id = serializers.PrimaryKeyRelatedField(
+        queryset=Campaign.objects.none(), source='campaign', write_only=True, required=False, allow_null=True,
+    )
+    payer_name = serializers.CharField(read_only=True)
     mark_paid = serializers.BooleanField(
         write_only=True,
         required=False,
@@ -202,28 +286,33 @@ class JobSerializer(serializers.ModelSerializer):
     amount_due = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     expenses_total = serializers.SerializerMethodField()
     expenses_to_reimburse = serializers.SerializerMethodField()
-    payments = PaymentSerializer(many=True, read_only=True)
+    payments = PaymentNestedSerializer(many=True, read_only=True)
     expenses = ExpenseSerializer(many=True, read_only=True)
     attachments = AttachmentNestedSerializer(many=True, read_only=True)
+    invoices = InvoiceNestedSerializer(many=True, read_only=True)
 
     class Meta:
         model = Job
         fields = [
-            'id', 'agency', 'agency_id',
-            'first_day', 'work_days', 'daily_pay',
-            'contract_type', 'payment_months',
-            'total', 'due_date', 'paid', 'paid_on', 'mark_paid',
+            'id',
+            'agency', 'agency_id', 'client_name', 'payer_name',
+            'end_client', 'end_client_id', 'campaign', 'campaign_id', 'location',
+            'expected_amount', 'amount_type',
+            'first_day', 'work_days', 'daily_pay', 'contract_type',
+            'gross_amount', 'withholding_amount',
+            'payment_months', 'due_date', 'notes',
+            'total', 'paid', 'paid_on', 'mark_paid',
             'amount_paid', 'amount_due',
             'expenses_total', 'expenses_to_reimburse',
-            'payments', 'expenses', 'attachments',
+            'payments', 'expenses', 'attachments', 'invoices',
         ]
-        read_only_fields = ('total', 'due_date', 'paid', 'paid_on')
+        read_only_fields = ('total', 'paid', 'paid_on')
 
     def get_fields(self):
         fields = super().get_fields()
-        user = _request_user(self)
-        if user is not None and user.is_authenticated:
-            fields['agency_id'].queryset = Agency.objects.filter(owner=user)
+        fields['agency_id'].queryset = _owned(self, Agency)
+        fields['end_client_id'].queryset = _owned(self, Client)
+        fields['campaign_id'].queryset = _owned(self, Campaign)
         return fields
 
     def get_expenses_total(self, job):
@@ -234,25 +323,48 @@ class JobSerializer(serializers.ModelSerializer):
         return f"{sum(pending, 0):.2f}"
 
     def validate_work_days(self, value):
-        if value < 1:
+        if value is not None and value < 1:
             raise serializers.ValidationError('Inserisci almeno un giorno di lavoro.')
         return value
 
-    def validate_daily_pay(self, value):
-        if value < 0:
-            raise serializers.ValidationError('Il compenso non puo essere negativo.')
-        return value
-
     def validate_payment_months(self, value):
-        if value < 1:
+        if value is not None and value < 1:
             raise serializers.ValidationError('I mesi di pagamento devono essere almeno 1.')
         return value
+
+    def _non_negative(self, value, message):
+        if value is not None and value < 0:
+            raise serializers.ValidationError(message)
+        return value
+
+    def validate_daily_pay(self, value):
+        return self._non_negative(value, 'Il compenso non puo essere negativo.')
+
+    def validate_expected_amount(self, value):
+        return self._non_negative(value, "L'importo non puo essere negativo.")
+
+    def validate_gross_amount(self, value):
+        return self._non_negative(value, 'Il lordo non puo essere negativo.')
+
+    def validate_withholding_amount(self, value):
+        return self._non_negative(value, 'La ritenuta non puo essere negativa.')
+
+    def validate(self, attrs):
+        # A due date typed by hand replaces the "N months after the work date" rule.
+        if 'due_date' in attrs and 'payment_months' not in attrs:
+            attrs['payment_months'] = None
+        return attrs
 
     def _save(self, instance_factory, validated_data):
         mark_paid = validated_data.pop('mark_paid', False)
         job = instance_factory(validated_data)
-        if mark_paid:
+        if mark_paid and not job.paid:
             job.settle()
+            user = _request_user(self)
+            if user is not None and job.paid:
+                activity.record(
+                    user, 'create', 'pagamento', f"Saldo registrato per {job.payer_name} ({job.total} EUR)", job=job
+                )
         else:
             # Total may have changed: re-derive the paid status from the payments.
             job.sync_paid_status()
@@ -263,3 +375,132 @@ class JobSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         return self._save(lambda data: super(JobSerializer, self).update(instance, data), validated_data)
+
+
+class JobBriefSerializer(serializers.ModelSerializer):
+    payer_name = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Job
+        fields = ['id', 'payer_name', 'first_day', 'total', 'paid']
+
+
+# --- Invoices ---------------------------------------------------------------
+
+
+class InvoiceSerializer(serializers.ModelSerializer):
+    owner = serializers.HiddenField(default=serializers.CurrentUserDefault())
+    jobs = serializers.PrimaryKeyRelatedField(many=True, queryset=Job.objects.none(), required=False)
+    jobs_detail = JobBriefSerializer(source='jobs', many=True, read_only=True)
+    has_file = serializers.SerializerMethodField()
+    is_overdue = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Invoice
+        fields = [
+            'id', 'kind', 'number', 'status', 'issue_date', 'due_date', 'amount',
+            'jobs', 'jobs_detail', 'file_name', 'has_file', 'is_overdue', 'notes', 'created_at', 'owner',
+        ]
+        read_only_fields = ['file_name', 'created_at']
+
+    def get_fields(self):
+        fields = super().get_fields()
+        fields['jobs'].child_relation.queryset = _owned(self, Job)
+        return fields
+
+    def get_has_file(self, invoice):
+        return bool(invoice.file)
+
+    def get_is_overdue(self, invoice):
+        if invoice.status in ('paid', 'draft') or invoice.due_date is None:
+            return invoice.status == 'overdue'
+        return invoice.status == 'overdue' or invoice.due_date < timezone.localdate()
+
+    def validate_amount(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("L'importo non puo essere negativo.")
+        return value
+
+
+# --- Saved filters, activity, reminders, fiscal settings -------------------------
+
+SAVED_FILTER_KEYS = {
+    'status', 'contract_type', 'agency', 'payer', 'search', 'end_client', 'campaign',
+    'first_from', 'first_to', 'due_from', 'due_to', 'has_due_date', 'amount_min', 'amount_max',
+}
+
+
+class SavedFilterSerializer(serializers.ModelSerializer):
+    owner = serializers.HiddenField(default=serializers.CurrentUserDefault())
+
+    class Meta:
+        model = SavedFilter
+        fields = ['id', 'name', 'params', 'is_default', 'owner']
+        validators = [unique_per_owner(SavedFilter, 'Hai gia una vista con questo nome.')]
+
+    def validate_params(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Formato non valido.')
+        unknown = set(value) - SAVED_FILTER_KEYS
+        if unknown:
+            raise serializers.ValidationError(f"Filtri non riconosciuti: {', '.join(sorted(unknown))}.")
+        # Store only filled-in values, always as strings.
+        return {key: str(val) for key, val in value.items() if val not in ('', None)}
+
+
+class ActivityLogSerializer(serializers.ModelSerializer):
+    action_label = serializers.CharField(source='get_action_display', read_only=True)
+
+    class Meta:
+        model = ActivityLog
+        fields = ['id', 'created_at', 'action', 'action_label', 'entity', 'entity_id', 'job', 'summary']
+
+
+class ReminderSettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ReminderSettings
+        fields = ['enabled', 'notify_upcoming', 'notify_overdue', 'days_before', 'overdue_repeat_days']
+
+    def validate_days_before(self, value):
+        if not 1 <= value <= 60:
+            raise serializers.ValidationError('Scegli un valore tra 1 e 60 giorni.')
+        return value
+
+    def validate_overdue_repeat_days(self, value):
+        if not 1 <= value <= 60:
+            raise serializers.ValidationError('Scegli un valore tra 1 e 60 giorni.')
+        return value
+
+
+class NotificationLogSerializer(serializers.ModelSerializer):
+    category_label = serializers.CharField(source='get_category_display', read_only=True)
+    jobs_count = serializers.IntegerField(source='jobs.count', read_only=True)
+
+    class Meta:
+        model = NotificationLog
+        fields = [
+            'id', 'sent_at', 'category', 'category_label', 'channel', 'recipient',
+            'subject', 'body', 'success', 'error', 'jobs_count',
+        ]
+
+
+class FiscalSettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FiscalSettings
+        fields = ['occasional_withholding_rate', 'other_tax_rate', 'occasional_threshold', 'tax_regime', 'notes']
+
+    def _percent(self, value):
+        if value is not None and not 0 <= value < 100:
+            raise serializers.ValidationError('Inserisci una percentuale tra 0 e 99.')
+        return value
+
+    def validate_occasional_withholding_rate(self, value):
+        return self._percent(value)
+
+    def validate_other_tax_rate(self, value):
+        return self._percent(value)
+
+    def validate_occasional_threshold(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError('La soglia deve essere maggiore di zero.')
+        return value

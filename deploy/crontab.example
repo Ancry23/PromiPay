@@ -1,0 +1,12 @@
+# Scheduled jobs for a Docker deployment. Install with: crontab deploy/crontab.example
+# (adjust the path; "docker compose exec -T" runs the command inside the running backend container)
+PROMIPAY=/percorso/PromiPay
+
+# Payment reminders, every morning at 08:00
+0 8 * * *  cd $PROMIPAY && docker compose exec -T backend python manage.py send_payment_reminders
+
+# Database dump every night at 02:30 (PostgreSQL), kept for 14 days
+30 2 * * * cd $PROMIPAY && docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > $PROMIPAY/backups/promipay_$(date +\%F).sql.gz && find $PROMIPAY/backups -name '*.sql.gz' -mtime +14 -delete
+
+# Health check every 10 minutes: emails DJANGO_ADMINS when the database or the storage is unreachable
+*/10 * * * * cd $PROMIPAY && docker compose exec -T backend python manage.py check_health --notify > /dev/null 2>&1

@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import api, { apiErrorMessage } from "../api/axios";
 import { useAuth } from "../auth/AuthContext";
+import ReminderSettings from "../components/ReminderSettings";
 import Toast from "../components/Toast";
 
 export default function Account() {
@@ -80,6 +81,11 @@ export default function Account() {
           </div>
         </form>
       </section>
+
+      <ReminderSettings
+        hasEmail={Boolean(user?.email)}
+        onSaved={(message) => setToast({ type: "success", message })}
+      />
 
       <section className="panel">
         <div className="section-head">

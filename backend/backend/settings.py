@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
 import os
+import sys
 from datetime import timedelta
 from pathlib import Path
 
@@ -34,6 +35,9 @@ def env_list(name, default):
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
+
+# Name of the deployment (development, staging, production): shown by /api/health/ and sent to Sentry.
+ENVIRONMENT = os.environ.get("DJANGO_ENVIRONMENT", "development")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env_bool("DJANGO_DEBUG", False)
@@ -134,12 +138,18 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 
+# Fast (insecure) hashing only while running the test suite: it makes the tests several times quicker.
+if len(sys.argv) > 1 and sys.argv[1] == "test":
+    PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+
+
 # Internationalization
 # https://docs.djangoproject.com/en/4.2/topics/i18n/
 
 LANGUAGE_CODE = "en-us"
 
-TIME_ZONE = "UTC"
+# "Today" (overdue jobs, reminders, forecasts) follows this time zone.
+TIME_ZONE = os.environ.get("DJANGO_TIME_ZONE", "Europe/Rome")
 
 USE_I18N = True
 
@@ -156,6 +166,28 @@ STATIC_ROOT = Path(os.environ.get("DJANGO_STATIC_ROOT", BASE_DIR / "staticfiles"
 MEDIA_ROOT = Path(os.environ.get("DJANGO_MEDIA_ROOT", BASE_DIR / "media"))
 MAX_ATTACHMENT_SIZE = int(os.environ.get("MAX_ATTACHMENT_SIZE_MB", "10")) * 1024 * 1024
 ALLOWED_ATTACHMENT_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png", ".heic", ".webp"]
+
+# Optional external storage for uploads (S3-compatible: AWS S3, Backblaze B2, Cloudflare R2, MinIO...).
+# Needs `pip install django-storages[s3]` (included in requirements-prod.txt).
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
+if os.environ.get("S3_BUCKET_NAME"):
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": os.environ["S3_BUCKET_NAME"],
+            "access_key": os.environ.get("S3_ACCESS_KEY_ID"),
+            "secret_key": os.environ.get("S3_SECRET_ACCESS_KEY"),
+            "region_name": os.environ.get("S3_REGION_NAME") or None,
+            "endpoint_url": os.environ.get("S3_ENDPOINT_URL") or None,
+            # Private objects: files are only ever served through the authenticated API.
+            "default_acl": "private",
+            "querystring_auth": True,
+            "file_overwrite": False,
+        },
+    }
 
 # Where the SPA runs: used to build password-reset links sent by email.
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173").rstrip("/")
@@ -221,6 +253,74 @@ EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "25"))
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", False)
+
+
+# Who gets an email when the site raises an unhandled error or a health check fails.
+# Format: "Nome <email>, Altro <email>" or just a comma-separated list of addresses.
+ADMINS = [
+    (item.split("<")[0].strip() or item.strip(), item.split("<")[-1].strip(" >"))
+    for item in os.environ.get("DJANGO_ADMINS", "").split(",")
+    if item.strip()
+]
+SERVER_EMAIL = os.environ.get("SERVER_EMAIL", DEFAULT_FROM_EMAIL)
+
+# Backups older than this make `check_health` fail (0 disables the check).
+BACKUP_MAX_AGE_HOURS = int(os.environ.get("BACKUP_MAX_AGE_HOURS", "0"))
+
+
+# Logging: always to the console (captured by Docker / systemd), optionally to a rotating file.
+
+LOG_LEVEL = os.environ.get("DJANGO_LOG_LEVEL", "INFO")
+LOG_FILE = os.environ.get("DJANGO_LOG_FILE", "")
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
+    },
+    "filters": {
+        "require_debug_false": {"()": "django.utils.log.RequireDebugFalse"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "formatter": "standard"},
+        "mail_admins": {
+            "level": "ERROR",
+            "filters": ["require_debug_false"],
+            "class": "django.utils.log.AdminEmailHandler",
+        },
+    },
+    "root": {"handlers": ["console"], "level": "WARNING"},
+    "loggers": {
+        "django": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "django.request": {"handlers": ["console", "mail_admins"], "level": "ERROR", "propagate": False},
+        "promipay": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+    },
+}
+if LOG_FILE:
+    LOGGING["handlers"]["file"] = {
+        "class": "logging.handlers.RotatingFileHandler",
+        "filename": LOG_FILE,
+        "maxBytes": 5 * 1024 * 1024,
+        "backupCount": 5,
+        "formatter": "standard",
+    }
+    for logger_name in ("django", "django.request", "promipay"):
+        LOGGING["loggers"][logger_name]["handlers"].append("file")
+
+
+# Error monitoring (optional): set SENTRY_DSN to send unhandled errors to Sentry.
+
+SENTRY_DSN = os.environ.get("SENTRY_DSN", "")
+if SENTRY_DSN:
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        environment=ENVIRONMENT,
+        traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLE_RATE", "0")),
+        send_default_pii=False,
+    )
 
 
 # Security hardening when DEBUG is off

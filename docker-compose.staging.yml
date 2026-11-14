@@ -1,0 +1,17 @@
+# Test environment, fully separate from production: its own database, volumes, port and settings.
+#
+#   cp deploy/.env.staging.example deploy/.env.staging        (fill it in)
+#   docker compose -p promipay-staging -f docker-compose.yml -f docker-compose.staging.yml up -d --build
+#
+# "-p promipay-staging" gives every container and volume a different name, so nothing is shared
+# with the production stack even on the same machine.
+services:
+  db:
+    env_file: !override
+      - deploy/.env.staging
+  backend:
+    env_file: !override
+      - deploy/.env.staging
+  frontend:
+    ports: !override
+      - "${PROMIPAY_STAGING_PORT:-8081}:80"

@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DJANGO_STATIC_ROOT=/app/staticfiles \
     DJANGO_MEDIA_ROOT=/app/media \
-    DJANGO_BACKUP_DIR=/app/backups
+    DJANGO_BACKUP_DIR=/app/backups \
+    DJANGO_LOG_FILE=/app/logs/promipay.log
 
 WORKDIR /app
 
@@ -14,7 +15,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements-prod.txt
 COPY backend/ /app/
 
 RUN useradd --create-home promipay \
-    && mkdir -p /app/staticfiles /app/media /app/backups \
+    && mkdir -p /app/staticfiles /app/media /app/backups /app/logs \
     && chown -R promipay /app
 USER promipay
 

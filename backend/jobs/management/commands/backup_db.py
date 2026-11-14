@@ -6,13 +6,19 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connections
 
+from jobs.backups import BackupError, verify_backup
+
 
 class Command(BaseCommand):
-    help = "Make a consistent copy of the SQLite database in BACKUP_DIR and keep only the most recent ones."
+    help = (
+        "Make a consistent copy of the SQLite database in BACKUP_DIR, verify it with a restore test "
+        "and keep only the most recent copies."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument('--keep', type=int, default=14, help='Quanti backup conservare (default 14).')
         parser.add_argument('--dir', help='Cartella di destinazione (default BACKUP_DIR).')
+        parser.add_argument('--no-verify', action='store_true', help='Salta il test di ripristino.')
 
     def handle(self, *args, **options):
         db = settings.DATABASES['default']
@@ -31,14 +37,27 @@ class Command(BaseCommand):
         # sqlite3's online backup API copies a consistent snapshot even while the app is writing.
         connection = connections['default']
         connection.ensure_connection()
-        with sqlite3.connect(target) as destination:
+        destination = sqlite3.connect(target)
+        try:
             connection.connection.backup(destination)
+        finally:
+            destination.close()
+
+        verified = ''
+        if not options['no_verify']:
+            try:
+                counts = verify_backup(target)
+            except BackupError as exc:
+                # A backup that cannot be restored is worse than none: do not let it replace good ones.
+                target.unlink(missing_ok=True)
+                raise CommandError(f"Backup NON valido, eliminato: {exc}") from exc
+            verified = f" Ripristino verificato ({counts['jobs_job']} lavori, {counts['jobs_payment']} pagamenti)."
 
         backups = sorted(backup_dir.glob('promipay_*.sqlite3'))
         for old in backups[:-options['keep']]:
             old.unlink()
 
         self.stdout.write(self.style.SUCCESS(
-            f"Backup creato: {target} ({target.stat().st_size // 1024} KB). "
+            f"Backup creato: {target} ({target.stat().st_size // 1024} KB).{verified} "
             f"Conservati {min(len(backups), options['keep'])} backup."
         ))

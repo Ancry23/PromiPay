@@ -18,6 +18,10 @@ function describeDelay(days) {
 
 const initialForm = {
   name: "",
+  contact_name: "",
+  contact_email: "",
+  contact_phone: "",
+  notes: "",
 };
 
 export default function Agencies() {
@@ -67,6 +71,10 @@ export default function Agencies() {
 
     const payload = {
       name: form.name.trim(),
+      contact_name: form.contact_name.trim(),
+      contact_email: form.contact_email.trim(),
+      contact_phone: form.contact_phone.trim(),
+      notes: form.notes.trim(),
     };
 
     if (!payload.name) {
@@ -100,6 +108,10 @@ export default function Agencies() {
     setEditingId(agency.id);
     setForm({
       name: agency.name ?? "",
+      contact_name: agency.contact_name ?? "",
+      contact_email: agency.contact_email ?? "",
+      contact_phone: agency.contact_phone ?? "",
+      notes: agency.notes ?? "",
     });
     setSubmitError("");
   };
@@ -140,20 +152,36 @@ export default function Agencies() {
           </div>
         </div>
 
-        <form className="form-grid" onSubmit={handleSubmit}>
+        <form className="form-grid two-columns" onSubmit={handleSubmit}>
           <label className="field">
             <span>Nome</span>
             <input
               type="text"
               value={form.name}
-              onChange={(event) => setForm({ name: event.target.value })}
+              onChange={(event) => setForm({ ...form, name: event.target.value })}
               placeholder="Es. Promo Team Milano"
             />
           </label>
+          <label className="field">
+            <span>Contatto di riferimento</span>
+            <input type="text" value={form.contact_name} onChange={(event) => setForm({ ...form, contact_name: event.target.value })} />
+          </label>
+          <label className="field">
+            <span>Email del contatto</span>
+            <input type="email" value={form.contact_email} onChange={(event) => setForm({ ...form, contact_email: event.target.value })} />
+          </label>
+          <label className="field">
+            <span>Telefono del contatto</span>
+            <input type="text" value={form.contact_phone} onChange={(event) => setForm({ ...form, contact_phone: event.target.value })} />
+          </label>
+          <label className="field full-width">
+            <span>Note</span>
+            <input type="text" value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} />
+          </label>
 
-          {submitError ? <p className="error-text compact">{submitError}</p> : null}
+          {submitError ? <p className="error-text compact full-width">{submitError}</p> : null}
 
-          <div className="actions-row">
+          <div className="actions-row full-width">
             <button className="primary-button" type="submit" disabled={saving}>
               {saving ? "Salvataggio..." : isEditing ? "Aggiorna agenzia" : "Crea agenzia"}
             </button>
@@ -170,7 +198,7 @@ export default function Agencies() {
         <div className="section-head">
           <div>
             <h2>Agenzie</h2>
-            <p className="muted">Le agenzie con cui collabori.</p>
+            <p className="muted">Le agenzie intermediarie con cui collabori. I clienti finali sono nella pagina Clienti.</p>
           </div>
           <span className="badge">{agencies.length} elementi</span>
         </div>
@@ -186,7 +214,7 @@ export default function Agencies() {
           <ul className="agency-list">
             {agencies.map((agency) => (
               <li key={agency.id} className="agency-item">
-                <AgencySummary name={agency.name} stats={stats[agency.id]} />
+                <AgencySummary agency={agency} stats={stats[agency.id]} />
                 <div className="inline-actions">
                   <button className="ghost-button" type="button" onClick={() => startEdit(agency)}>
                     Modifica
@@ -233,7 +261,9 @@ export default function Agencies() {
   );
 }
 
-function AgencySummary({ name, stats }) {
+function AgencySummary({ agency, stats }) {
+  const { name } = agency;
+  const contact = [agency.contact_name, agency.contact_email, agency.contact_phone].filter(Boolean).join(" \u00b7 ");
   const badge = reliability(stats);
   const parts = [];
   if (stats) {
@@ -250,6 +280,7 @@ function AgencySummary({ name, stats }) {
       <strong>{name}</strong>{" "}
       {badge ? <span className={`mini-badge tone-${badge.tone}`}>{badge.label}</span> : null}
       {parts.length ? <p className="muted compact-line">{parts.join(" \u00b7 ")}</p> : null}
+      {contact ? <p className="muted compact-line small-note">Contatto: {contact}</p> : null}
     </div>
   );
 }

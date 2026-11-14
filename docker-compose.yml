@@ -25,12 +25,21 @@ services:
     volumes:
       - static:/app/staticfiles
       - media:/app/media
+      - logs:/app/logs
+    healthcheck:
+      # Fails when the database or the upload storage is not reachable.
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 
   frontend:
     build: ./frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "${PROMIPAY_PORT:-8080}:80"
     volumes:
@@ -40,3 +49,4 @@ volumes:
   pgdata:
   static:
   media:
+  logs:

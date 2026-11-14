@@ -28,3 +28,9 @@ deploy/.env.production
 
 # Generated documents
 *.pdf
+.claude/
+# Logs and staging secrets
+backend/logs/
+*.log
+deploy/.env.staging
+backups/

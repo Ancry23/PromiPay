@@ -1,29 +1,22 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import api, { listResults } from "../api/axios";
+import ForecastChart from "../components/ForecastChart";
 import { formatCurrency, formatDate } from "../utils/formatters";
 import { getDueTone } from "../utils/dueTone";
 
 const dashboardFilters = [
   { key: "all", label: "Tutti" },
   { key: "open", label: "Aperti" },
+  { key: "partial", label: "Parziali" },
   { key: "overdue", label: "In ritardo" },
   { key: "due_soon", label: "7 giorni" },
   { key: "paid", label: "Pagati" },
 ];
 
-const emptySummary = {
-  total_jobs: 0,
-  total_agencies: 0,
-  overdue_count: 0,
-  due_soon_count: 0,
-  total_open: 0,
-  total_paid: 0,
-};
-
 export default function Home() {
-  const [summary, setSummary] = useState(emptySummary);
-  const [loading, setLoading] = useState(true);
+  const [summary, setSummary] = useState(null);
+  const [history, setHistory] = useState([]);
   const [error, setError] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
   const [filteredJobs, setFilteredJobs] = useState([]);
@@ -33,20 +26,16 @@ export default function Home() {
 
   useEffect(() => {
     let active = true;
-
-    api
-      .get("jobs/summary/")
-      .then((response) => {
-        if (active) setSummary(response.data);
+    Promise.all([api.get("jobs/summary/"), api.get("jobs/contract-stats/")])
+      .then(([summaryResponse, historyResponse]) => {
+        if (!active) return;
+        setSummary(summaryResponse.data);
+        setHistory(historyResponse.data);
       })
       .catch((err) => {
         console.error("Errore dashboard:", err);
         if (active) setError("Impossibile caricare la dashboard.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
       });
-
     return () => {
       active = false;
     };
@@ -58,7 +47,9 @@ export default function Home() {
 
     Promise.all([
       api.get("jobs/", { params: { status, page_size: 8 } }),
-      api.get("jobs/", { params: { status, page_size: 5, ordering: "due_date", paid: status ? undefined : false } }),
+      api.get("jobs/", {
+        params: { status: status ?? "open", has_due_date: true, page_size: 5, ordering: "due_date" },
+      }),
     ])
       .then(([previewResponse, upcomingResponse]) => {
         if (!active) return;
@@ -77,20 +68,20 @@ export default function Home() {
     };
   }, [activeFilter]);
 
-  if (loading) {
-    return (
-      <section className="panel">
-        <h2>Dashboard</h2>
-        <p className="muted">Caricamento in corso...</p>
-      </section>
-    );
-  }
-
   if (error) {
     return (
       <section className="panel">
         <h2>Dashboard</h2>
         <p className="error-text">{error}</p>
+      </section>
+    );
+  }
+
+  if (!summary) {
+    return (
+      <section className="panel">
+        <h2>Dashboard</h2>
+        <p className="muted">Caricamento in corso...</p>
       </section>
     );
   }
@@ -101,42 +92,75 @@ export default function Home() {
         <div className="section-head">
           <div>
             <h2>Dashboard</h2>
-            <p className="muted">Una vista rapida su volumi, incassi e scadenze.</p>
+            <p className="muted">
+              {summary.total_jobs} lavori, {summary.open_count} ancora da incassare.
+            </p>
           </div>
-          <span className="badge">Aggiornata ora</span>
-        </div>
-
-        <div className="filter-row" aria-label="Filtri dashboard">
-          {dashboardFilters.map((filter) => (
-            <button
-              key={filter.key}
-              type="button"
-              className={activeFilter === filter.key ? "filter-chip active" : "filter-chip"}
-              onClick={() => setActiveFilter(filter.key)}
-            >
-              {filter.label}
-            </button>
-          ))}
+          <Link className="primary-button link-button" to="/jobs">
+            + Nuovo lavoro
+          </Link>
         </div>
 
         <div className="stats-grid">
           <article className="stat-card">
-            <span className="stat-label">Lavori totali</span>
-            <strong className="stat-value">{summary.total_jobs}</strong>
+            <span className="stat-label">Totale atteso</span>
+            <strong className="stat-value">{formatCurrency(summary.expected_total)}</strong>
           </article>
           <article className="stat-card">
-            <span className="stat-label">Agenzie attive</span>
-            <strong className="stat-value">{summary.total_agencies}</strong>
+            <span className="stat-label">Gia ricevuto</span>
+            <strong className="stat-value">{formatCurrency(summary.received_total)}</strong>
           </article>
           <article className="stat-card">
-            <span className="stat-label">Da incassare</span>
-            <strong className="stat-value">{formatCurrency(summary.total_open)}</strong>
+            <span className="stat-label">Residuo da incassare</span>
+            <strong className="stat-value">{formatCurrency(summary.outstanding_total)}</strong>
           </article>
-          <article className="stat-card">
-            <span className="stat-label">Gia incassato</span>
-            <strong className="stat-value">{formatCurrency(summary.total_paid)}</strong>
+          <article className={summary.overdue_count > 0 ? "stat-card stat-danger" : "stat-card"}>
+            <span className="stat-label">In ritardo</span>
+            <strong className="stat-value">{formatCurrency(summary.overdue_amount)}</strong>
+            <span className="muted small-note">{summary.overdue_count} pagamenti scaduti</span>
           </article>
         </div>
+
+        <h3 className="subhead">Incassi previsti</h3>
+        <div className="stats-grid three">
+          <article className="stat-card">
+            <span className="stat-label">Prossimi 7 giorni</span>
+            <strong className="stat-value">{formatCurrency(summary.expected_7_days)}</strong>
+          </article>
+          <article className="stat-card">
+            <span className="stat-label">Prossimi 30 giorni</span>
+            <strong className="stat-value">{formatCurrency(summary.expected_30_days)}</strong>
+          </article>
+          <article className="stat-card">
+            <span className="stat-label">Prossimi 90 giorni</span>
+            <strong className="stat-value">{formatCurrency(summary.expected_90_days)}</strong>
+          </article>
+        </div>
+
+        <div className="alert-stack two">
+          <Link className="alert-row alert-neutral" to="/jobs?status=open&has_due_date=false">
+            <span className="alert-label">
+              Lavori senza scadenza <span className="muted">(da pianificare)</span>
+            </span>
+            <strong>
+              {summary.unscheduled_count} &middot; {formatCurrency(summary.unscheduled_amount)}
+            </strong>
+          </Link>
+          <Link className="alert-row alert-neutral" to="/jobs?contract_type=unspecified">
+            <span className="alert-label">Lavori senza contratto definito</span>
+            <strong>{summary.no_contract_count}</strong>
+          </Link>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="section-head">
+          <div>
+            <h2>Previsioni</h2>
+            <p className="muted">Entrate previste per mese e per tipo di contratto.</p>
+          </div>
+        </div>
+        <ForecastChart />
       </section>
 
       <div className="dashboard-grid">
@@ -144,28 +168,44 @@ export default function Home() {
           <div className="section-head">
             <div>
               <h2>Scadenze vicine</h2>
-              <p className="muted">Le prossime posizioni aperte ordinate per data.</p>
+              <p className="muted">Le prossime posizioni con scadenza, ordinate per data.</p>
             </div>
-            <Link className="ghost-button link-button" to="/jobs">
-              Vai ai lavori
+            <Link className="ghost-button link-button" to="/calendar">
+              Calendario
             </Link>
           </div>
 
+          <div className="filter-row" aria-label="Filtri dashboard">
+            {dashboardFilters.map((filter) => (
+              <button
+                key={filter.key}
+                type="button"
+                className={activeFilter === filter.key ? "filter-chip active" : "filter-chip"}
+                onClick={() => setActiveFilter(filter.key)}
+              >
+                {filter.label}
+              </button>
+            ))}
+          </div>
+
           {upcomingJobs.length === 0 ? (
-            <p className="muted">Nessun lavoro corrisponde al filtro selezionato.</p>
+            <p className="muted">Nessun lavoro con scadenza corrisponde al filtro selezionato.</p>
           ) : (
             <ul className="summary-list">
               {upcomingJobs.map((job) => (
                 <li key={job.id} className="summary-item">
                   <div>
-                    <strong>{job.agency?.name ?? "-"}</strong>
+                    <Link to={`/jobs?job=${job.id}`}>
+                      <strong>{job.payer_name}</strong>
+                    </Link>
                     <p className="muted compact-line">
-                      Inizio {formatDate(job.first_day)} • Scadenza {formatDate(job.due_date)}
+                      {job.first_day ? `Lavoro ${formatDate(job.first_day)} • ` : ""}Scadenza{" "}
+                      {formatDate(job.due_date)}
                     </p>
                   </div>
                   <div className="summary-meta">
                     <span className={`mini-badge tone-${getDueTone(job.due_date, job.paid)}`}>
-                      {job.paid ? "Pagato" : "Aperto"}
+                      {job.paid ? "Pagato" : Number(job.amount_paid) > 0 ? "Parziale" : "Aperto"}
                     </span>
                     <strong>{formatCurrency(job.paid ? job.total : job.amount_due)}</strong>
                   </div>
@@ -178,23 +218,43 @@ export default function Home() {
         <section className="panel">
           <div className="section-head">
             <div>
-              <h2>Attenzione</h2>
-              <p className="muted">I punti che richiedono movimento adesso.</p>
+              <h2>Storico per contratto</h2>
+              <p className="muted">Quanto hai maturato e incassato per tipo di contratto.</p>
             </div>
           </div>
-
-          <div className="alert-stack">
-            <article className="alert-row alert-danger">
-              <span className="alert-label">In ritardo</span>
-              <strong>{summary.overdue_count}</strong>
-            </article>
-            <article className="alert-row alert-warning">
-              <span className="alert-label">In scadenza entro 7 giorni</span>
-              <strong>{summary.due_soon_count}</strong>
-            </article>
-            <Link className="ghost-button link-button" to="/calendar">
-              Apri il calendario
-            </Link>
+          <div className="table-wrap">
+            <table className="data-table compact-table">
+              <thead>
+                <tr>
+                  <th>Contratto</th>
+                  <th>Lavori</th>
+                  <th>Maturato</th>
+                  <th>Incassato</th>
+                  <th>Media</th>
+                  <th>Ritardo medio</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.map((row) => (
+                  <tr key={row.contract_type}>
+                    <td>{row.label}</td>
+                    <td>{row.jobs}</td>
+                    <td>{formatCurrency(row.accrued)}</td>
+                    <td>{formatCurrency(row.received)}</td>
+                    <td>{row.average_amount === null ? "-" : formatCurrency(row.average_amount)}</td>
+                    <td>
+                      {row.avg_delay_days === null
+                        ? "-"
+                        : row.avg_delay_days > 0
+                          ? `${row.avg_delay_days} gg`
+                          : row.avg_delay_days === 0
+                            ? "puntuale"
+                            : `${Math.abs(row.avg_delay_days)} gg in anticipo`}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </section>
       </div>
@@ -217,10 +277,10 @@ export default function Home() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Agenzia</th>
-                  <th>Inizio</th>
+                  <th>Committente</th>
+                  <th>Data lavoro</th>
                   <th>Scadenza</th>
-                  <th>Totale</th>
+                  <th>Importo</th>
                   <th>Residuo</th>
                   <th>Stato</th>
                 </tr>
@@ -228,14 +288,16 @@ export default function Home() {
               <tbody>
                 {filteredJobs.map((job) => (
                   <tr key={job.id}>
-                    <td>{job.agency?.name ?? "-"}</td>
+                    <td>
+                      <Link to={`/jobs?job=${job.id}`}>{job.payer_name}</Link>
+                    </td>
                     <td>{formatDate(job.first_day)}</td>
-                    <td>{formatDate(job.due_date)}</td>
+                    <td>{job.due_date ? formatDate(job.due_date) : "Da pianificare"}</td>
                     <td>{formatCurrency(job.total)}</td>
                     <td>{formatCurrency(job.amount_due)}</td>
                     <td>
                       <span className={`status ${job.paid ? "status-paid" : "status-open"}`}>
-                        {job.paid ? "Pagato" : "Da pagare"}
+                        {job.paid ? "Pagato" : Number(job.amount_paid) > 0 ? "Parziale" : "Da pagare"}
                       </span>
                     </td>
                   </tr>
