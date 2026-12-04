@@ -7,10 +7,11 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
 from django.core.mail import send_mail
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import DecimalField, F, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import FileResponse, HttpResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
@@ -471,26 +472,33 @@ class InvoiceViewSet(ActivityLogMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post', 'delete'], url_path='file')
     def file(self, request, pk=None):
-        invoice = self.get_object()
-        if invoice.file:
-            invoice.file.storage.delete(invoice.file.name)
-        if request.method == 'DELETE':
-            invoice.file, invoice.file_name = '', ''
-            invoice.save(update_fields=['file', 'file_name'])
-            activity.record(request.user, 'delete', 'fattura', f"Rimosso il file da {self.activity_label(invoice)}", entity_id=invoice.pk)
-            return Response(self.get_serializer(invoice).data)
+        removing = request.method == 'DELETE'
+        upload = None
+        if not removing:
+            upload = request.FILES.get('file')
+            if upload is None:
+                raise ValidationError({'file': 'Nessun file ricevuto.'})
+            try:
+                validate_upload(upload)
+            except ValidationError as exc:
+                raise ValidationError({'file': exc.detail}) from exc
 
-        upload = request.FILES.get('file')
-        if upload is None:
-            raise ValidationError({'file': 'Nessun file ricevuto.'})
-        try:
-            validate_upload(upload)
-        except ValidationError as exc:
-            raise ValidationError({'file': exc.detail}) from exc
-        invoice.file_name = os.path.basename(upload.name)[:255]
-        invoice.file.save(upload.name, upload, save=False)
-        invoice.save(update_fields=['file', 'file_name'])
-        activity.record(request.user, 'create', 'fattura', f"Caricato {invoice.file_name} su {self.activity_label(invoice)}", entity_id=invoice.pk)
+        with transaction.atomic():
+            invoice = self.get_object()
+            invoice = get_object_or_404(self.get_queryset().select_for_update(), pk=invoice.pk)
+            previous_name = invoice.file.name
+            storage = invoice.file.storage
+            if removing:
+                invoice.file, invoice.file_name = '', ''
+                action, message = 'delete', f"Rimosso il file da {self.activity_label(invoice)}"
+            else:
+                invoice.file_name = os.path.basename(upload.name)[:255]
+                invoice.file.save(upload.name, upload, save=False)
+                action, message = 'create', f"Caricato {invoice.file_name} su {self.activity_label(invoice)}"
+            invoice.save(update_fields=['file', 'file_name'])
+            activity.record(request.user, action, 'fattura', message, entity_id=invoice.pk)
+            if previous_name and previous_name != invoice.file.name:
+                transaction.on_commit(lambda: storage.delete(previous_name), robust=True)
         return Response(self.get_serializer(invoice).data)
 
     @action(detail=True)

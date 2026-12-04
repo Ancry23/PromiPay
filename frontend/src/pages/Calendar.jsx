@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { fetchAll } from "../api/axios";
-import { formatCurrency } from "../utils/formatters";
+import { formatCurrency, parseLocalDate as parse, todayIso as iso } from "../utils/formatters";
 
 const WEEKDAYS = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"];
 
@@ -11,17 +11,6 @@ const EVENT_TYPES = {
   "due-paid": { label: "Scadenza gia pagata", order: 2 },
   payment: { label: "Pagamento ricevuto", order: 3 },
 };
-
-function iso(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function parse(value) {
-  return new Date(`${value}T00:00:00`);
-}
 
 function describe(event) {
   if (event.type === "work") {

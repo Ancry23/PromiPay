@@ -1,10 +1,12 @@
+import { parseLocalDate } from "./formatters";
+
 const DAY_MS = 1000 * 60 * 60 * 24;
 
 export function daysUntil(dateString) {
   if (!dateString) return null;
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const due = new Date(`${dateString}T00:00:00`);
+  const due = parseLocalDate(dateString);
   return Math.round((due - today) / DAY_MS);
 }
 

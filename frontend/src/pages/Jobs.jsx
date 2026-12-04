@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import TableScroll from "../components/TableScroll";
+import ConfirmDelete from "../components/ConfirmDelete";
 import { useSearchParams } from "react-router-dom";
 import api, { fetchAll, listResults } from "../api/axios";
 import JobDetailsModal from "../components/JobDetailsModal";
@@ -280,7 +282,7 @@ export default function Jobs() {
         ) : null}
 
         {!error && jobs.length > 0 ? (
-          <div className="table-wrap">
+          <TableScroll label="Elenco lavori">
             <table className="data-table">
               <thead>
                 <tr>
@@ -371,7 +373,7 @@ export default function Jobs() {
                 })}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         ) : null}
 
         {totalPages > 1 ? (
@@ -404,34 +406,16 @@ export default function Jobs() {
       ) : null}
 
       {jobToDelete ? (
-        <div className="modal-backdrop" role="presentation">
-          <section className="modal-card" aria-labelledby="job-delete-title">
-            <h3 id="job-delete-title">Eliminare questo lavoro?</h3>
-            <p className="muted">
-              Stai per rimuovere il lavoro di <strong>{jobToDelete.payer_name}</strong>
-              {jobToDelete.first_day ? (
-                <>
-                  {" "}
-                  del <strong>{formatDate(jobToDelete.first_day)}</strong>
-                </>
-              ) : null}
-              . Verranno eliminati anche pagamenti, spese e documenti.
-            </p>
-            <div className="actions-row">
-              <button className="danger-button" type="button" onClick={handleDelete} disabled={deletingId !== null}>
-                Conferma eliminazione
-              </button>
-              <button
-                className="secondary-button"
-                type="button"
-                onClick={() => setJobToDelete(null)}
-                disabled={deletingId !== null}
-              >
-                Annulla
-              </button>
-            </div>
-          </section>
-        </div>
+        <ConfirmDelete
+          title={"Eliminare questo lavoro?"}
+          busy={deletingId !== null}
+          onCancel={() => setJobToDelete(null)}
+          onConfirm={handleDelete}
+        >
+          Stai per rimuovere il lavoro di <strong>{jobToDelete.payer_name}</strong>
+          {jobToDelete.first_day ? <> del <strong>{formatDate(jobToDelete.first_day)}</strong></> : null}
+          . Verranno eliminati anche pagamenti, spese e documenti.
+        </ConfirmDelete>
       ) : null}
     </section>
   );

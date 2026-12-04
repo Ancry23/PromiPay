@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import ConfirmDelete from "../components/ConfirmDelete";
 import api, { apiErrorMessage, fetchAll } from "../api/axios";
 import Toast from "../components/Toast";
 import { formatCurrency } from "../utils/formatters";
@@ -235,27 +236,14 @@ export default function Agencies() {
       </section>
 
       {agencyToDelete ? (
-        <div className="modal-backdrop" role="presentation">
-          <section className="modal-card" aria-labelledby="agency-delete-title">
-            <h3 id="agency-delete-title">Eliminare questa agenzia?</h3>
-            <p className="muted">
-              Stai per rimuovere <strong>{agencyToDelete.name}</strong>. Se ha lavori collegati, il backend blocchera l'operazione.
-            </p>
-            <div className="actions-row">
-              <button className="danger-button" type="button" onClick={handleDelete} disabled={deletingId !== null}>
-                Conferma eliminazione
-              </button>
-              <button
-                className="secondary-button"
-                type="button"
-                onClick={() => setAgencyToDelete(null)}
-                disabled={deletingId !== null}
-              >
-                Annulla
-              </button>
-            </div>
-          </section>
-        </div>
+        <ConfirmDelete
+          title={"Eliminare questa agenzia?"}
+          busy={deletingId !== null}
+          onCancel={() => setAgencyToDelete(null)}
+          onConfirm={handleDelete}
+        >
+          Stai per rimuovere <strong>{agencyToDelete.name}</strong>. Se ha lavori collegati, l'operazione sara bloccata.
+        </ConfirmDelete>
       ) : null}
     </section>
   );

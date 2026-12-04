@@ -48,8 +48,10 @@ python -c "from django.core.management.utils import get_random_secret_key; print
 ### Frontend
 
 ```bash
+nvm install                             # installa la versione indicata in .nvmrc
+nvm use
 cd frontend
-npm install
+npm ci
 npm run dev                             # http://localhost:5173
 ```
 

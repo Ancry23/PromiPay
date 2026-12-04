@@ -990,6 +990,28 @@ class InvoiceApiTests(AuthenticatedApiTestCase):
         self.assertEqual(response.data["status"], "draft")
         self.assertEqual(response.data["jobs"], [])
 
+    def test_failed_file_replacement_preserves_old_file(self):
+        invoice = Invoice.objects.create(owner=self.user)
+        url = f"/api/invoices/{invoice.id}/file/"
+        download_url = f"/api/invoices/{invoice.id}/download/"
+        old_upload = SimpleUploadedFile("original.pdf", b"%PDF-1.4 original")
+        self.assertEqual(self.client.post(url, {"file": old_upload}, format="multipart").status_code, 200)
+        invoice.refresh_from_db()
+        old_path = invoice.file.path
+
+        invalid = SimpleUploadedFile("invalid.txt", b"invalid")
+        self.assertEqual(self.client.post(url, {"file": invalid}, format="multipart").status_code, 400)
+        self.assertEqual(b"".join(self.client.get(download_url).streaming_content), b"%PDF-1.4 original")
+
+        replacement = SimpleUploadedFile("replacement.pdf", b"%PDF-1.4 replacement")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.post(url, {"file": replacement}, format="multipart").status_code, 200)
+        self.assertFalse(os.path.exists(old_path))
+        self.assertEqual(b"".join(self.client.get(download_url).streaming_content), b"%PDF-1.4 replacement")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.delete(url).status_code, 200)
+        self.assertEqual(self.client.get(download_url).status_code, 404)
+
     def test_rejects_foreign_jobs_bad_files_and_foreign_access(self):
         foreign_job = Job.objects.create(owner=self.other, client_name="Z", expected_amount=1)
         self.assertEqual(self.client.post("/api/invoices/", {"jobs": [foreign_job.id]}, format="json").status_code, 400)

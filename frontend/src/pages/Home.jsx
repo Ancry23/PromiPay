@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import TableScroll from "../components/TableScroll";
 import { Link } from "react-router-dom";
 import api, { listResults } from "../api/axios";
 import ForecastChart from "../components/ForecastChart";
@@ -181,6 +182,7 @@ export default function Home() {
                 key={filter.key}
                 type="button"
                 className={activeFilter === filter.key ? "filter-chip active" : "filter-chip"}
+                aria-pressed={activeFilter === filter.key}
                 onClick={() => setActiveFilter(filter.key)}
               >
                 {filter.label}
@@ -222,7 +224,7 @@ export default function Home() {
               <p className="muted">Quanto hai maturato e incassato per tipo di contratto.</p>
             </div>
           </div>
-          <div className="table-wrap">
+          <TableScroll label="Lavori filtrati">
             <table className="data-table compact-table">
               <thead>
                 <tr>
@@ -255,7 +257,7 @@ export default function Home() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         </section>
       </div>
 
@@ -273,7 +275,7 @@ export default function Home() {
         {!listError && filteredJobs.length === 0 ? (
           <p className="muted">Nessun risultato per il filtro corrente.</p>
         ) : (
-          <div className="table-wrap">
+          <TableScroll label="Storico per contratto">
             <table className="data-table">
               <thead>
                 <tr>
@@ -304,7 +306,7 @@ export default function Home() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         )}
       </section>
     </section>

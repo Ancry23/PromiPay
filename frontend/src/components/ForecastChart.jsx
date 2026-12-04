@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import TableScroll from "./TableScroll";
 import api from "../api/axios";
 import { contractColors } from "../utils/constants";
 import { formatCurrency } from "../utils/formatters";
@@ -167,7 +168,7 @@ export default function ForecastChart() {
 
       <details className="chart-table">
         <summary>Mostra i dati in tabella</summary>
-        <div className="table-wrap">
+        <TableScroll label="Previsioni mensili per contratto">
           <table className="data-table compact-table">
             <thead>
               <tr>
@@ -192,7 +193,7 @@ export default function ForecastChart() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableScroll>
       </details>
       <p className="muted small-note">
         Calcolato sul residuo ancora da incassare (gli acconti gia ricevuti sono sottratti), nel mese della scadenza.

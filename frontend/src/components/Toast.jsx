@@ -8,5 +8,5 @@ export default function Toast({ toast, onDone }) {
   }, [toast, onDone]);
 
   if (!toast) return null;
-  return <div className={`toast toast-${toast.type}`}>{toast.message}</div>;
+  return <div role={toast.type === "error" ? "alert" : "status"} className={`toast toast-${toast.type}`}>{toast.message}</div>;
 }

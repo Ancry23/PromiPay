@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import TableScroll from "../components/TableScroll";
 import api, { fetchAll } from "../api/axios";
 import EntityManager from "../components/EntityManager";
 import Toast from "../components/Toast";
@@ -95,7 +96,7 @@ export default function Clients() {
         {earnings.length === 0 ? (
           <p className="muted">Nessun lavoro registrato.</p>
         ) : (
-          <div className="table-wrap">
+          <TableScroll label="Analisi dei guadagni">
             <table className="data-table compact-table">
               <thead>
                 <tr>
@@ -118,7 +119,7 @@ export default function Clients() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         )}
       </section>
 

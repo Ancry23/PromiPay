@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import TableScroll from "../components/TableScroll";
 import api from "../api/axios";
 import FiscalSettingsForm from "../components/FiscalSettingsForm";
 import Toast from "../components/Toast";
@@ -203,7 +204,7 @@ export default function Fiscal() {
           </div>
           <span className={`mini-badge tone-${thresholdTone}`}>{occasional.percent}%</span>
         </div>
-        <div className="progress" role="progressbar" aria-valuenow={occasional.percent} aria-valuemin={0} aria-valuemax={100}>
+        <div className="progress" role="progressbar" aria-label="Percentuale della soglia per prestazioni occasionali" aria-valuenow={Math.min(occasional.percent, 100)} aria-valuemin={0} aria-valuemax={100}>
           <div className={`progress-bar tone-bar-${thresholdTone}`} style={{ width: `${Math.min(occasional.percent, 100)}%` }} />
         </div>
         <p className="muted">
@@ -242,7 +243,7 @@ export default function Fiscal() {
           {data.by_agency.length === 0 ? (
             <p className="muted">Nessun dato per l'anno selezionato.</p>
           ) : (
-            <div className="table-wrap">
+            <TableScroll label="Riepilogo per agenzia">
               <table className="data-table compact-table">
                 <thead>
                   <tr>
@@ -263,7 +264,7 @@ export default function Fiscal() {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableScroll>
           )}
         </section>
 

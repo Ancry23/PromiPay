@@ -1,4 +1,5 @@
 import { useState } from "react";
+import ConfirmDelete from "./ConfirmDelete";
 import api, { apiErrorMessage } from "../api/axios";
 
 function emptyValues(fields) {
@@ -152,20 +153,14 @@ export default function EntityManager({ title, subtitle, endpoint, items, fields
       )}
 
       {toDelete ? (
-        <div className="modal-backdrop" role="presentation">
-          <section className="modal-card" aria-labelledby="entity-delete-title">
-            <h3 id="entity-delete-title">Eliminare {toDelete.name}?</h3>
-            <p className="muted">I lavori collegati restano, ma perdono questo collegamento.</p>
-            <div className="actions-row">
-              <button className="danger-button" type="button" onClick={remove} disabled={busy}>
-                Conferma eliminazione
-              </button>
-              <button className="secondary-button" type="button" onClick={() => setToDelete(null)} disabled={busy}>
-                Annulla
-              </button>
-            </div>
-          </section>
-        </div>
+        <ConfirmDelete
+          title={`Eliminare ${toDelete.name}?`}
+          busy={busy}
+          onCancel={() => setToDelete(null)}
+          onConfirm={remove}
+        >
+          I lavori collegati restano, ma perdono questo collegamento.
+        </ConfirmDelete>
       ) : null}
     </section>
   );

@@ -495,18 +495,17 @@ a {
   cursor: default;
 }
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
+.modal-card::backdrop {
   background: rgba(23, 32, 51, 0.38);
-  display: grid;
-  place-items: center;
-  padding: 20px;
-  z-index: 30;
 }
 
 .modal-card {
-  width: min(100%, 460px);
+  width: min(calc(100% - 24px), 460px);
+  max-width: calc(100% - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: inherit;
   background: #ffffff;
   border: 1px solid #d9e1ec;
   border-radius: 8px;
@@ -517,6 +516,20 @@ a {
 .modal-card h3 {
   margin: 0;
   line-height: 1.1;
+}
+
+.page, .page-grid, .panel, .table-wrap {
+  min-width: 0;
+}
+
+.field input, .field select, .field textarea {
+  min-width: 0;
+  max-width: 100%;
+}
+
+:is(a, button, input, select, textarea, summary, .table-wrap):focus-visible {
+  outline: 2px solid #184f98;
+  outline-offset: 2px;
 }
 
 @media (max-width: 720px) {
@@ -587,9 +600,7 @@ a {
 }
 
 .modal-card.modal-wide {
-  width: min(100%, 620px);
-  max-height: calc(100vh - 40px);
-  overflow-y: auto;
+  width: min(calc(100% - 24px), 620px);
 }
 
 .payment-list {
@@ -778,6 +789,16 @@ a {
 
 .calendar-legend .chip {
   display: inline-block;
+}
+
+a.chip {
+  min-height: 24px;
+  min-width: 24px;
+  align-content: center;
+}
+
+.calendar-cell a.chip:focus-visible {
+  outline-offset: -2px;
 }
 
 .chip-work { background: #e3ebf8; color: #23406e; }

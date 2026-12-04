@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import TableScroll from "../components/TableScroll";
+import ConfirmDelete from "../components/ConfirmDelete";
 import { Link } from "react-router-dom";
 import api, { apiErrorMessage, fetchAll } from "../api/axios";
 import Toast from "../components/Toast";
@@ -103,7 +105,14 @@ export default function Invoices() {
       if (file) {
         const body = new FormData();
         body.append("file", file);
-        await api.post(`invoices/${response.data.id}/file/`, body);
+        try {
+          await api.post(`invoices/${response.data.id}/file/`, body);
+        } catch (err) {
+          setEditingId(response.data.id);
+          await load();
+          setFormError(`Documento salvato. ${apiErrorMessage(err, "Caricamento non riuscito.")} Puoi riprovare il caricamento.`);
+          return;
+        }
       }
       setToast({ type: "success", message: editingId ? "Documento aggiornato." : "Documento creato." });
       reset();
@@ -244,7 +253,7 @@ export default function Invoices() {
             <input type="text" value={form.notes} onChange={(event) => setField("notes", event.target.value)} />
           </label>
 
-          {formError ? <p className="error-text compact full-width">{formError}</p> : null}
+          {formError ? <p role="alert" className="error-text compact full-width">{formError}</p> : null}
           <div className="actions-row full-width">
             <button className="primary-button" type="submit" disabled={busy}>
               {busy ? "Attendere..." : editingId ? "Salva modifiche" : "Crea documento"}
@@ -268,7 +277,7 @@ export default function Invoices() {
         </div>
 
         <div className="filter-row" role="group" aria-label="Filtra per stato">
-          <button type="button" className={statusFilter === "" ? "filter-chip active" : "filter-chip"} onClick={() => setStatusFilter("")}>
+          <button type="button" className={statusFilter === "" ? "filter-chip active" : "filter-chip"} aria-pressed={statusFilter === ""} onClick={() => setStatusFilter("")}>
             Tutte
           </button>
           {invoiceStatusOptions.map((option) => (
@@ -276,6 +285,7 @@ export default function Invoices() {
               key={option.value}
               type="button"
               className={statusFilter === option.value ? "filter-chip active" : "filter-chip"}
+              aria-pressed={statusFilter === option.value}
               onClick={() => setStatusFilter(option.value)}
             >
               {option.label}
@@ -287,7 +297,7 @@ export default function Invoices() {
         {!error && visible.length === 0 ? <p className="muted">Nessun documento.</p> : null}
 
         {visible.length > 0 ? (
-          <div className="table-wrap">
+          <TableScroll label="Fatture e ricevute">
             <table className="data-table">
               <thead>
                 <tr>
@@ -364,38 +374,24 @@ export default function Invoices() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         ) : null}
       </section>
 
       {toDelete ? (
-        <div className="modal-backdrop" role="presentation">
-          <section className="modal-card" aria-labelledby="invoice-delete-title">
-            <h3 id="invoice-delete-title">Eliminare questo documento?</h3>
-            <p className="muted">
-              {labelOf(invoiceKindOptions, toDelete.kind)} {toDelete.number || "senza numero"}: verra eliminato anche il
-              file allegato. I lavori collegati non vengono toccati.
-            </p>
-            <div className="actions-row">
-              <button
-                className="danger-button"
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  const target = toDelete;
-                  setToDelete(null);
-                  if (editingId === target.id) reset();
-                  await act(() => api.delete(`invoices/${target.id}/`), "Documento eliminato.");
-                }}
-              >
-                Conferma eliminazione
-              </button>
-              <button className="secondary-button" type="button" onClick={() => setToDelete(null)} disabled={busy}>
-                Annulla
-              </button>
-            </div>
-          </section>
-        </div>
+        <ConfirmDelete
+          title={"Eliminare questo documento?"}
+          busy={busy}
+          onCancel={() => setToDelete(null)}
+          onConfirm={async () => {
+            const target = toDelete;
+            setToDelete(null);
+            if (editingId === target.id) reset();
+            await act(() => api.delete(`invoices/${target.id}/`), "Documento eliminato.");
+          }}
+        >
+          {labelOf(invoiceKindOptions, toDelete.kind)} {toDelete.number || "senza numero"}: verra eliminato anche il file allegato.
+        </ConfirmDelete>
       ) : null}
     </section>
   );

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Modal from "./Modal";
 import api, { apiErrorMessage } from "../api/axios";
 import { invoiceStatusOptions, labelOf, paymentKindOptions } from "../utils/constants";
 import { downloadFile } from "../utils/download";
@@ -42,8 +43,7 @@ export default function JobDetailsModal({ job, onClose, onChanged }) {
   };
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={(event) => event.target === event.currentTarget && !busy && onClose()}>
-      <section className="modal-card modal-wide" aria-labelledby="details-title">
+    <Modal titleId="details-title" wide busy={busy} onClose={onClose}>
         <div className="section-head">
           <div>
             <h3 id="details-title">
@@ -57,18 +57,17 @@ export default function JobDetailsModal({ job, onClose, onChanged }) {
             </p>
             {job.notes ? <p className="muted note-line">{job.notes}</p> : null}
           </div>
-          <button className="secondary-button" type="button" onClick={onClose} disabled={busy}>
+          <button className="secondary-button" type="button" onClick={onClose} disabled={busy} data-initial-focus>
             Chiudi
           </button>
         </div>
 
-        <div className="filter-row" role="tablist">
+        <div className="filter-row" role="group" aria-label="Dettagli del lavoro">
           {TABS.map((t) => (
             <button
               key={t.key}
               type="button"
-              role="tab"
-              aria-selected={tab === t.key}
+              aria-pressed={tab === t.key}
               className={tab === t.key ? "filter-chip active" : "filter-chip"}
               onClick={() => {
                 setTab(t.key);
@@ -85,8 +84,7 @@ export default function JobDetailsModal({ job, onClose, onChanged }) {
         {tab === "documents" ? <DocumentsTab job={job} busy={busy} run={run} setError={setError} /> : null}
 
         {error ? <p className="error-text">{error}</p> : null}
-      </section>
-    </div>
+    </Modal>
   );
 }
 
@@ -147,15 +145,17 @@ function PaymentsTab({ job, busy, run }) {
             ))}
           </select>
         </label>
-        <label className="field">
-          <span>Importo</span>
-          <input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        <div className="field">
+          <label className="field">
+            <span>Importo</span>
+            <input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          </label>
           {remaining > 0 && Number(amount) !== remaining ? (
             <button className="link-text align-start" type="button" onClick={() => { setAmount(job.amount_due); setKind("balance"); }}>
               Usa il residuo ({formatCurrency(remaining)})
             </button>
           ) : null}
-        </label>
+        </div>
         <label className="field">
           <span>Data effettiva di incasso</span>
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
@@ -177,7 +177,7 @@ function PaymentsTab({ job, busy, run }) {
 const initialExpense = { date: "", category: "travel", amount: "", reimbursable: true, note: "" };
 
 function ExpensesTab({ job, busy, run }) {
-  const [form, setForm] = useState(() => ({ ...initialExpense, date: job.first_day }));
+  const [form, setForm] = useState(() => ({ ...initialExpense, date: job.first_day ?? todayIso() }));
   const setField = (key, value) => setForm((current) => ({ ...current, [key]: value }));
 
   const addExpense = async (event) => {
