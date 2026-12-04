@@ -28,9 +28,11 @@ Funzioni principali:
 
 ### Backend
 
+Il backend usa Python 3.12 e Django 5.2 LTS.
+
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 cp backend/.env.example backend/.env   # poi imposta DJANGO_SECRET_KEY
 cd backend
@@ -149,9 +151,9 @@ I promemoria si possono lanciare ogni giorno senza creare doppioni: ogni lavoro 
 e quelli in ritardo vengono ripetuti secondo l'intervallo scelto dall'utente. Esempio di pianificazione con cron:
 
 ```
-0 8 * * *    cd /percorso/PromiPay/backend && ../venv/bin/python manage.py send_payment_reminders
-30 2 * * *   cd /percorso/PromiPay/backend && ../venv/bin/python manage.py backup_db
-*/10 * * * * cd /percorso/PromiPay/backend && ../venv/bin/python manage.py check_health --notify
+0 8 * * *    cd /percorso/PromiPay/backend && ../.venv/bin/python manage.py send_payment_reminders
+30 2 * * *   cd /percorso/PromiPay/backend && ../.venv/bin/python manage.py backup_db
+*/10 * * * * cd /percorso/PromiPay/backend && ../.venv/bin/python manage.py check_health --notify
 ```
 
 ## Test
